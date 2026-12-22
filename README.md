@@ -1,0 +1,95 @@
+# Palien Server
+
+Host your own community server for the game **Palien**. Your server appears in the in-game **Server List**, with the name, password and player limit you choose.
+
+> This repository contains only the server program. It does not include the game itself.
+
+## Quick start (Windows)
+
+1. Download [**palien-server-windows.zip**](https://github.com/paliengame/palien-server/releases/latest/download/palien-server-windows.zip) and extract it to a folder. Nothing else needs to be installed.
+2. Double-click **`start-server.bat`**. The first time, it asks for the server name, player limit, port, welcome message and password.
+3. Open **TCP port 7777** so that players can reach you:
+   - **Rented server (VPS):** allow the port in your provider's firewall panel, if it has one.
+   - **Home computer:** set up port forwarding for TCP 7777 on your router.
+
+Once your server can be reached from the internet, it shows up in the list by itself within about a minute. The server window tells you if something is in the way.
+
+## Quick start (Linux)
+
+Requires [Node.js](https://nodejs.org) 20 or newer.
+
+```sh
+git clone https://github.com/paliengame/palien-server.git
+cd palien-server
+sh start-server.sh
+```
+
+Add `--no-prompt` to start without questions, for example from a service.
+
+## How players join
+
+- In the game: **Multiplayer → Server List**, then pick your server.
+- Or type your address at the bottom of the Multiplayer screen, for example `203.0.113.10`. Add the port if it is not 7777: `203.0.113.10:7778`.
+
+## Player data
+
+Every character on your server is one file on **your** computer:
+
+```
+players/
+  traveler5295.json
+  nova.json
+```
+
+- Nothing is lost when the server or the computer is turned off. Players continue where they left off when you start it again.
+- A copy is made in `backups/` every day, and the last 7 days are kept.
+- **Do not delete the `players` folder.** Take it with you when you move the server to another machine.
+- To restore a backup: stop the server, copy the files from `backups/<date>/` into `players/`, start the server.
+- Stop the server before editing a file by hand.
+
+Characters belong to one server. The key to a character is stored in the player's browser; players can move it to another computer with **Copy my profile code** in the game's profile menu.
+
+## Settings
+
+Edit `settings.json` and restart the server. Delete the file to answer the questions again.
+
+| Setting | Meaning |
+| --- | --- |
+| `serverName` | Name shown in the server list |
+| `maxPlayers` | Player limit, 1 to 200 |
+| `port` | TCP port, 7777 by default |
+| `welcomeMessage` | Shown in the chat when someone joins |
+| `password` | Leave empty for a public server |
+| `showInServerList` | `false` hides the server from the in-game list |
+
+## Commands
+
+Type these in the server window:
+
+| Command | What it does |
+| --- | --- |
+| `players` | Who is online |
+| `say <message>` | Write to everyone's chat |
+| `kick <player>` | Remove a player |
+| `ban <player>` / `unban <player>` | Block a player, or lift the ban |
+| `transfer <old> > <new>` | Move a character to another registration, for players who lost their browser data |
+| `backup` | Back up the player files now |
+| `address` | Show the address again |
+| `stop` | Save and shut down |
+
+## Updating
+
+Stop the server, copy the files of the new version over the old ones and start it again. `players`, `backups` and `settings.json` are not part of the download, so they stay as they are.
+
+## Troubleshooting
+
+**Nobody can connect, or the server is not in the list.** Port 7777 is most likely closed. Check the Windows Firewall, your router and your provider's firewall. Some home internet connections share one public IP between customers (CGNAT); ask your provider for a public IP or use a VPS.
+
+**"Port 7777 is already in use".** The server is already running in another window, or another program uses the port. Change `port` in `settings.json`.
+
+**Players see "game version" errors.** Download the latest release of the server.
+
+## Good to know
+
+- The server relays messages and stores characters. Monsters are simulated by one of the players in each world, so it cannot fully prevent cheating. Use `ban` when needed.
+- When listed, your server's name, welcome message, address, player count and player limit are public.
