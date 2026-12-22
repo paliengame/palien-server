@@ -2,7 +2,7 @@
   "servers": [
     {
       "name": "Europe",
-      "address": ""
+      "address": "2.27.101.195"
     }
   ]
 }
