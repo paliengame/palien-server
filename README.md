@@ -8,9 +8,8 @@ Host your own community server for the game **Palien**. Your server appears in t
 
 1. Download [**palien-server-windows.zip**](https://github.com/paliengame/palien-server/releases/latest/download/palien-server-windows.zip) and extract it to a folder. Nothing else needs to be installed.
 2. Double-click **`start-server.bat`**. The first time, it asks for the server name, player limit, port, welcome message and password.
-3. Open **TCP port 7777** so that players can reach you:
-   - **Rented server (VPS):** allow the port in your provider's firewall panel, if it has one.
-   - **Home computer:** set up port forwarding for TCP 7777 on your router.
+3. **At home, you are done.** The server opens TCP port 7777 on your router by itself (UPnP), keeps it open while it runs and closes it when you stop it. If your router does not allow this, the window tells you what to do.
+   **Rented server (VPS):** allow TCP port 7777 in your provider's firewall panel, if it has one.
 
 Once your server can be reached from the internet, it shows up in the list by itself within about a minute. The server window tells you if something is in the way.
 
@@ -85,6 +84,7 @@ Edit `settings.json` and restart the server. Delete the file to answer the quest
 | `welcomeMessage` | Shown in the chat when someone joins |
 | `password` | Leave empty for a public server |
 | `showInServerList` | `false` hides the server from the in-game list |
+| `openRouterPort` | `false` stops the server from opening the port on your home router |
 
 ## Commands
 
@@ -108,7 +108,9 @@ Stop the server, copy the files of the new version over the old ones and start i
 
 ## Troubleshooting
 
-**Nobody can connect, or the server is not in the list.** Port 7777 is most likely closed. Check the Windows Firewall, your router and your provider's firewall. Some home internet connections share one public IP between customers (CGNAT); ask your provider for a public IP or use a VPS.
+**Nobody can connect, or the server is not in the list.** Type `address` in the server window: it shows whether the port could be opened on your router. If not, turn on **UPnP** on your router's page and restart the server, or forward TCP 7777 to your computer by hand. Also check the Windows Firewall and your provider's firewall. Some home internet connections share one public IP between customers (CGNAT); ask your provider for a public IP or use a VPS.
+
+**"The official server list is offline".** This is not caused by your server or your port. Players can join by address, and your server is listed by itself once the list is back.
 
 **"Port 7777 is already in use".** The server is already running in another window, or another program uses the port. Change `port` in `settings.json`.
 

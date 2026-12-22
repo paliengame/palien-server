@@ -1,4 +1,4 @@
-// Palien community server 1.1.0 - https://github.com/paliengame/palien-server
+// Palien community server 1.2.0 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -3818,11 +3818,11 @@ var require_websocket_server = __commonJS({
       }
     };
     module.exports = WebSocketServer2;
-    function addListeners(server, map) {
-      for (const event of Object.keys(map)) server.on(event, map[event]);
+    function addListeners(server, map2) {
+      for (const event of Object.keys(map2)) server.on(event, map2[event]);
       return function removeListeners() {
-        for (const event of Object.keys(map)) {
-          server.removeListener(event, map[event]);
+        for (const event of Object.keys(map2)) {
+          server.removeListener(event, map2[event]);
         }
       };
     }
@@ -3862,7 +3862,6 @@ var require_websocket_server = __commonJS({
 // server/public/server.mjs
 import { execFileSync, spawnSync } from "node:child_process";
 import fs2 from "node:fs";
-import os from "node:os";
 import path2 from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -4906,6 +4905,149 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
   };
 }
 
+// server/router-port.mjs
+import dgram from "node:dgram";
+import os from "node:os";
+var LABEL = "Palien Server";
+var LEASE = 3600;
+var RENEW = 6e5;
+var TRIES2 = 5;
+var SSDP = { host: "239.255.255.250", port: 1900 };
+var TARGETS = ["urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2", "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:service:WANPPPConnection:1"];
+var isPrivate = (ip) => /^(0\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
+var localIps = () => Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === "IPv4" && !i.internal).map((i) => i.address);
+var tag = (xml, name) => new RegExp(`<(?:\\w+:)?${name}[^>]*>\\s*([^<]*?)\\s*</`, "i").exec(xml)?.[1] ?? "";
+function search(ips, { ssdp, wait }) {
+  return new Promise((done) => {
+    const found = /* @__PURE__ */ new Map(), socks = [];
+    let timer = null;
+    const end = () => {
+      clearTimeout(timer);
+      for (const s of socks) try {
+        s.close();
+      } catch {
+      }
+      done([...found.values()]);
+    };
+    timer = setTimeout(end, wait);
+    for (const local of ips) {
+      const s = dgram.createSocket("udp4");
+      socks.push(s);
+      s.on("error", () => {
+      });
+      s.on("message", (m, from) => {
+        const location = /^location:\s*(\S+)/im.exec(m.toString())?.[1];
+        try {
+          if (new URL(location).hostname !== from.address || !isPrivate(from.address)) return;
+        } catch {
+          return;
+        }
+        if (!found.size) clearTimeout(timer), timer = setTimeout(end, Math.min(400, wait));
+        found.set(location, { location, local });
+      });
+      s.bind(0, local, () => {
+        const ask2 = () => {
+          for (const st of TARGETS) try {
+            s.send(`M-SEARCH * HTTP/1.1\r
+HOST: 239.255.255.250:1900\r
+MAN: "ssdp:discover"\r
+MX: 1\r
+ST: ${st}\r
+\r
+`, ssdp.port, ssdp.host, () => {
+            });
+          } catch {
+          }
+        };
+        ask2();
+        setTimeout(ask2, wait / 3).unref();
+      });
+    }
+  });
+}
+async function service({ location, local }) {
+  try {
+    const xml = await (await fetch(location, { signal: AbortSignal.timeout(5e3), redirect: "error" })).text();
+    for (const [, body] of xml.matchAll(/<service>([\s\S]*?)<\/service>/gi)) {
+      const type = tag(body, "serviceType");
+      if (!/:WAN(IP|PPP)Connection:\d+$/.test(type)) continue;
+      const url = new URL(tag(body, "controlURL"), tag(xml, "URLBase") || location);
+      if (url.hostname === new URL(location).hostname) return { url: url.href, type, local };
+    }
+  } catch {
+  }
+  return null;
+}
+async function call(svc, action, args = {}) {
+  const body = `<?xml version="1.0"?>\r
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:${action} xmlns:u="${svc.type}">${Object.entries(args).map(([k, v]) => `<${k}>${v}</${k}>`).join("")}</u:${action}></s:Body></s:Envelope>`;
+  try {
+    const r = await fetch(svc.url, { method: "POST", headers: { "Content-Type": 'text/xml; charset="utf-8"', SOAPAction: `"${svc.type}#${action}"` }, body, signal: AbortSignal.timeout(6e3), redirect: "error" });
+    const xml = await r.text();
+    return r.ok ? { xml } : { error: +tag(xml, "errorCode") || r.status };
+  } catch {
+    return { error: -1 };
+  }
+}
+async function map(svc, port, first) {
+  for (let external = first; external < first + TRIES2 && external < 65536; external++) {
+    const key = { NewRemoteHost: "", NewExternalPort: external, NewProtocol: "TCP" };
+    const old = await call(svc, "GetSpecificPortMappingEntry", key);
+    let mine = true;
+    if (old.xml) {
+      const here = tag(old.xml, "NewInternalClient") === svc.local && +tag(old.xml, "NewInternalPort") === port;
+      if (here) mine = tag(old.xml, "NewPortMappingDescription") === LABEL;
+      else if (tag(old.xml, "NewInternalClient")) continue;
+      if (here && !mine) return { ok: true, svc, external, mine };
+    }
+    const add = (lease) => call(svc, "AddPortMapping", { ...key, NewInternalPort: port, NewInternalClient: svc.local, NewEnabled: 1, NewPortMappingDescription: LABEL, NewLeaseDuration: lease });
+    let r = await add(LEASE);
+    if (r.error && r.error !== 718 && r.error !== 606) r = await add(0);
+    if (r.xml) return { ok: true, svc, external, mine };
+    if (r.error !== 718) return { ok: false, why: "refused" };
+  }
+  return { ok: false, why: "busy" };
+}
+async function openRouterPort(port, { ips = localIps().filter(isPrivate), ssdp = SSDP, wait = 3e3, renew = RENEW, onChange = () => {
+} } = {}) {
+  let cur = { ok: false, why: "none" }, closed = false, busy = null;
+  const attempt = async () => {
+    const first = cur.external ?? port;
+    let last = { ok: false, why: "none" };
+    const known = cur.svc && [cur.svc];
+    for (const list of [known, null]) {
+      const svcs = list ?? (await Promise.all((await search(ips, { ssdp, wait })).map(service))).filter(Boolean);
+      for (const svc of svcs) {
+        const ip = tag((await call(svc, "GetExternalIPAddress")).xml ?? "", "NewExternalIPAddress");
+        const r = ip && isPrivate(ip) ? { ok: false, why: "shared" } : await map(svc, port, first);
+        if (r.ok) return { ...r, ip };
+        last = r;
+      }
+    }
+    return last;
+  };
+  const drop = (s) => s.ok && s.mine && call(s.svc, "DeletePortMapping", { NewRemoteHost: "", NewExternalPort: s.external, NewProtocol: "TCP" });
+  const run = async () => {
+    const was = cur, now = await attempt();
+    if (closed) return void await drop(now);
+    cur = now;
+    if (was.ok !== now.ok || was.external !== now.external || was.ip !== now.ip || was.why !== now.why) return true;
+  };
+  await (busy = run());
+  const timer = setInterval(() => busy = run().then((changed) => changed && onChange(cur)), renew);
+  timer.unref();
+  return {
+    state: () => cur,
+    async close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(timer);
+      const s = cur;
+      await Promise.race([Promise.all([drop(s), busy]), new Promise((r) => setTimeout(r, 3e3))]);
+    }
+  };
+}
+
 // server/public/http.mjs
 import http from "node:http";
 var esc = (s) => String(s).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
@@ -4929,7 +5071,7 @@ var PLAYERS = path2.join(HERE, "players");
 var BACKUPS = path2.join(HERE, "backups");
 var WIN = process.platform === "win32";
 var AUTO = process.argv.includes("--no-prompt");
-var DEFAULTS = { serverName: "My Palien Server", maxPlayers: 20, port: 7777, welcomeMessage: "", password: "", showInServerList: true };
+var DEFAULTS = { serverName: "My Palien Server", maxPlayers: 20, port: 7777, welcomeMessage: "", password: "", showInServerList: true, openRouterPort: true };
 var c = (n) => (s) => process.stdout.isTTY ? `\x1B[${n}m${s}\x1B[0m` : String(s);
 var bold = c("1");
 var green = c("32;1");
@@ -4948,7 +5090,8 @@ var clean = (d) => ({
   port: validPort(d.port),
   welcomeMessage: String(d.welcomeMessage ?? "").slice(0, 180),
   password: String(d.password ?? "").slice(0, 40),
-  showInServerList: d.showInServerList !== false
+  showInServerList: d.showInServerList !== false,
+  openRouterPort: d.openRouterPort !== false
 });
 function readConfig() {
   let text;
@@ -5025,16 +5168,15 @@ async function findMaster() {
   if (!master.url) throw new Error("official server address unknown");
   return master.url;
 }
-function listState(r, port) {
+function listState(r, port, router) {
   if (r.ok) return say(green(`  Your server is visible in the in-game list (${r.address})`));
   if (r.why === "closed") {
     say(yellow(`  ! Not in the in-game list yet: ${r.address} cannot be reached from the internet.`));
-    say(`    Open TCP ${port}: in your hosting provider's firewall, or as port forwarding on your home router. It will be listed automatically.`);
-  } else if (r.why === "master") say(yellow("  ! The official server list is not available right now. I will keep trying; players can still join by address."));
+    if (router?.ok) say("    The port is open on your router, so something else blocks it: antivirus or firewall on this computer, or a second router/modem in between.");
+    else say(`    Open TCP ${port}: in your hosting provider's firewall, or as port forwarding on your home router. It will be listed automatically.`);
+  } else if (r.why === "master") say(yellow("  ! The official server list is offline right now. This is not a problem with your server or your port.\n    I will keep trying; players can still join by address."));
   else say(yellow("  ! The server list did not accept this server (too many servers from the same IP?)."));
 }
-var isPrivate = (ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
-var localIps = () => Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === "IPv4" && !i.internal).map((i) => i.address);
 async function publicIp() {
   for (const url of ["https://api.ipify.org", "https://ifconfig.me/ip", "https://icanhazip.com"]) {
     try {
@@ -5056,20 +5198,42 @@ function adminHelp(admins, fresh = false) {
   }
   say(dim("      Add another admin: type  admin PlayerName  in this window."));
 }
-async function guide(cfg, port, admins) {
-  const ips = localIps(), ip = await publicIp() ?? ips.find((x) => !isPrivate(x)) ?? ips[0] ?? "127.0.0.1";
-  const short = (x) => port === 7777 ? x : `${x}:${port}`;
+function portHelp(port, router, lan) {
+  if (router?.ok) {
+    say(` ${bold("1)")} ${green(`Port ${router.external} is open on your router.`)} I did it for you, there is nothing to do.`);
+    if (router.external !== port) say(dim(`      Port ${port} was taken on your router, so players use ${router.external}. The address below includes it.`));
+    return;
+  }
+  say(` ${bold("1)")} Open TCP port ${bold(port)}:`);
+  if (!router) {
+    say("      - Rented server (VPS): in your provider's firewall panel, if it has one.");
+    if (lan) say(`      - Home computer: forward TCP ${port} to ${lan} on your router.`);
+    return;
+  }
+  if (router.why === "shared") {
+    say(yellow("      ! Your router has no internet address of its own, so players cannot reach this computer."));
+    say('      - Ask your internet provider for a public IP address (they call the current one "CGNAT").');
+    say("      - Or your router is connected to a second modem/router: forward the port there too.");
+    return say("      - Or run the server on a rented Windows or Linux server (VPS).");
+  }
+  say(yellow(`      ! I tried to open it on your router, but ${{ busy: "the port is used by another device", refused: "the router refused" }[router.why] ?? "the router did not answer"}.`));
+  if (router.why === "busy") say('      - Choose another "port" in settings.json (for example 7790) and start the server again.');
+  else say(`      - Easiest: open your router's page, turn on ${bold("UPnP")} and start the server again. I will do the rest.`);
+  say(`      - By hand: forward TCP ${port} to ${lan ?? "this computer"} on your router.`);
+  say("      - Rented server (VPS): use your provider's firewall panel, if it has one.");
+}
+async function guide(cfg, port, admins, router) {
+  const ips = localIps(), ip = router?.ok && router.ip || (await publicIp() ?? ips.find((x) => !isPrivate(x)) ?? ips[0] ?? "127.0.0.1");
+  const short = (x, p = port) => p === 7777 ? x : `${x}:${p}`;
   line();
   say(green(bold(` SERVER IS RUNNING - ${cfg.serverName}`)) + dim(`  (up to ${cfg.maxPlayers} players${cfg.password ? ", password protected" : ""})`));
   line();
   say(bold(" STEP 3 / 3 - Let players in\n"));
-  say(` ${bold("1)")} Open TCP port ${bold(port)}:`);
-  say("      - Rented server (VPS): in your provider's firewall panel, if it has one.");
-  if (!ips.includes(ip)) say(`      - Home computer: forward TCP ${port} to ${ips[0] ?? "this computer"} on your router.`);
+  portHelp(port, router, ips.includes(ip) ? null : ips[0]);
   say(`
  ${bold("2)")} Players join from the game: ${bold("Multiplayer > Server List")}, or by typing this address:
 `);
-  say(`        ${cyan(bold(short(ip)))}`);
+  say(`        ${cyan(bold(short(ip, router?.ok ? router.external : port)))}`);
   if (ips[0] && ips[0] !== ip) say(dim(`        Same network: ${short(ips[0])}`));
   say(`
  ${bold("3)")} ${admins.list().length ? "Server admins" : bold("Make yourself admin")}
@@ -5096,7 +5260,7 @@ var HELP = [
   ["stop", "save and shut down"]
 ];
 var WORLDS2 = { overworld: "Forest", nether: "Hell", ice: "Glacier" };
-function commands(server, cfg, stop) {
+function commands(server, cfg, stop, router) {
   const { rooms } = server, { book } = rooms;
   rl.on("line", async (text) => {
     const [cmd, ...rest] = text.trim().split(/\s+/), arg = rest.join(" ");
@@ -5142,7 +5306,7 @@ function commands(server, cfg, stop) {
       case "backup":
         return await book.flush(), say(`  ${backup() ?? "Nothing to back up yet."}`);
       case "address":
-        return guide(cfg, server.port, rooms.admins);
+        return guide(cfg, server.port, rooms.admins, router?.state());
       case "stop":
         return stop();
       default:
@@ -5170,24 +5334,31 @@ async function main() {
   }
   backup();
   setInterval(async () => (await server.rooms.book.flush(), backup()), 24 * 36e5);
-  let stopping = false;
+  let stopping = false, router = null;
   const stop = async () => {
     if (stopping) return;
     stopping = true;
     say("  Saving and shutting down...");
-    await server.close();
+    await Promise.all([server.close(), router?.close()]);
     process.exit(0);
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  process.on("SIGHUP", stop);
   rl.on("SIGINT", stop);
-  await guide(cfg, server.port, server.rooms.admins);
-  commands(server, cfg, stop);
+  if (cfg.openRouterPort && localIps().length && localIps().every(isPrivate)) {
+    say(dim("   Opening the port on your router..."));
+    router = await openRouterPort(server.port, {
+      onChange: (r) => r.ok ? log(green(`Port ${r.external} is open on your router${r.ip ? ` (${r.ip})` : ""}`)) : log(yellow("! The port on your router is closed. I will keep trying. Details: address"))
+    });
+  }
+  await guide(cfg, server.port, server.rooms.admins, router?.state());
+  commands(server, cfg, stop, router);
   if (cfg.showInServerList)
     announcer({
       master: findMaster,
-      info: () => ({ port: server.port, name: cfg.serverName, max: cfg.maxPlayers, players: server.rooms.players.size, version: PROTOCOL, locked: !!cfg.password, motd: cfg.welcomeMessage }),
-      onState: (r) => listState(r, server.port)
+      info: () => ({ port: router?.state().ok ? router.state().external : server.port, name: cfg.serverName, max: cfg.maxPlayers, players: server.rooms.players.size, version: PROTOCOL, locked: !!cfg.password, motd: cfg.welcomeMessage }),
+      onState: (r) => listState(r, server.port, router?.state())
     });
 }
 process.on("uncaughtException", (e) => (console.error(red("! Unexpected error:"), e), process.exit(1)));
