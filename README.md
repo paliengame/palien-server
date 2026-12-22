@@ -66,6 +66,7 @@ players/
 - Nothing is lost when the server or the computer is turned off. Players continue where they left off when you start it again.
 - A copy is made in `backups/` every day, and the last 7 days are kept.
 - **Do not delete the `players` folder.** Take it with you when you move the server to another machine.
+- `server-identity.key` in the same folder is your server's permanent identity. Thanks to it, players keep their characters even when your IP address changes. Never share this file.
 - To restore a backup: stop the server, copy the files from `backups/<date>/` into `players/`, start the server.
 - Stop the server before editing a file by hand.
 - **Gold cannot be edited.** Gold and items bought with Gold belong to the player's Steam account and are not stored on servers. If you write them into a player file, the server removes them and the game ignores them. In-game money (`$`) can be edited. Timed items such as Angel Wings can never last longer than their normal time.
@@ -109,6 +110,8 @@ Stop the server, copy the files of the new version over the old ones and start i
 ## Troubleshooting
 
 **Nobody can connect, or the server is not in the list.** Type `address` in the server window: it shows whether the port could be opened on your router. If not, turn on **UPnP** on your router's page and restart the server, or forward TCP 7777 to your computer by hand. Also check the Windows Firewall and your provider's firewall. Some home internet connections share one public IP between customers (CGNAT); ask your provider for a public IP or use a VPS.
+
+**My friends can join, but I cannot.** Most home routers do not let you use your public address from inside your home. Type the second address from the server window, for example `192.168.1.100`. From game version 0.4.2 on, joining from the Server List works at home too.
 
 **"The official server list is offline".** This is not caused by your server or your port. Players can join by address, and your server is listed by itself once the list is back.
 

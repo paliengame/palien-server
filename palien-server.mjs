@@ -1,4 +1,4 @@
-// Palien community server 1.2.0 - https://github.com/paliengame/palien-server
+// Palien community server 1.2.1 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -3861,7 +3861,7 @@ var require_websocket_server = __commonJS({
 
 // server/public/server.mjs
 import { execFileSync, spawnSync } from "node:child_process";
-import fs2 from "node:fs";
+import fs3 from "node:fs";
 import path2 from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
@@ -3882,12 +3882,14 @@ var WORLDS = ["overworld", "nether", "ice"];
 // src/net/registry.js
 var REPO = "paliengame/palien-server";
 var REPO_URL = `https://github.com/${REPO}`;
+var STORE_URL = "https://store.steampowered.com/app/5943760/";
 var SERVERS_URL = `https://raw.githubusercontent.com/${REPO}/main/servers.json`;
 var KIT_DOWNLOAD = `${REPO_URL}/releases/latest/download/palien-server-windows.zip`;
 
 // server/announce.mjs
 var ANNOUNCE_EVERY = 45e3;
-function announcer({ master: master2, info, onState }) {
+function announcer({ master: master2, info, onState, onReply = () => {
+} }) {
   let last = "";
   const run = async () => {
     let r;
@@ -3896,6 +3898,7 @@ function announcer({ master: master2, info, onState }) {
     } catch {
       r = { ok: false, why: "master" };
     }
+    onReply(r);
     const key = `${r.ok}${r.why}`;
     if (key !== last) last = key, onState(r);
   };
@@ -4010,6 +4013,7 @@ var PlayerBook = class {
   } } = {}) {
     Object.assign(this, { io, log });
     this.byPid = /* @__PURE__ */ new Map();
+    this.byAlt = /* @__PURE__ */ new Map();
     this.names = /* @__PURE__ */ new Map();
     this.files = /* @__PURE__ */ new Set();
     this.dirty = /* @__PURE__ */ new Set();
@@ -4031,6 +4035,7 @@ var PlayerBook = class {
   }
   _add(r) {
     this.byPid.set(r.pid, r);
+    if (typeof r.alt?.pid === "string") this.byAlt.set(r.alt.pid, r);
     this.names.set(lower(r.name), r.pid);
     this.files.add(r.file);
   }
@@ -4039,6 +4044,20 @@ var PlayerBook = class {
   }
   get(pid) {
     return this.byPid.get(pid) ?? null;
+  }
+  find(pid) {
+    return this.byPid.get(pid) ?? this.byAlt.get(pid) ?? null;
+  }
+  adopt(pid, key, old) {
+    if (this.find(pid) || !Array.isArray(old)) return;
+    for (const o of old.slice(0, 3)) {
+      const r = typeof o?.pid === "string" && typeof o.key === "string" && o.key.length <= 128 ? this.byPid.get(o.pid) : null;
+      if (!r || r.steam || r.key !== sha256(o.key)) continue;
+      this.byAlt.delete(r.alt?.pid);
+      r.alt = { pid, key: sha256(key) };
+      this.byAlt.set(pid, r);
+      return this.dirty.add(r);
+    }
   }
   _freeName(base, pid) {
     let name = base;
@@ -4064,7 +4083,7 @@ var PlayerBook = class {
   }
   login(pid, key, name, canCreate = () => true, steamId) {
     const hash = sha256(key);
-    let r = this.byPid.get(pid);
+    let r = this.find(pid);
     if (steamId) {
       const own = [...this.byPid.values()].find((x) => x.steam === steamId);
       if (own) {
@@ -4074,7 +4093,7 @@ var PlayerBook = class {
       if (r?.steam) return null;
     } else if (r?.steam) return null;
     if (r) {
-      if (r.key !== hash) return null;
+      if ((r.pid === pid ? r.key : r.alt.key) !== hash) return null;
       if (r.want !== name) this._rename(r, name);
     } else {
       if (!canCreate()) return null;
@@ -4606,7 +4625,8 @@ var Rooms = class {
     if (!isObj(hello) || hello.v !== PROTOCOL) return { deny: "version" };
     if (this.password && hello.pass !== this.password) return { deny: hello.pass ? "badpass" : "password" };
     if (!/^[a-f0-9]{16,64}$/.test(hello.pid) || typeof hello.key !== "string" || hello.key.length < 16 || hello.key.length > 128) return { deny: "version" };
-    const again = [...this.players.values()].find((o) => o.pid === hello.pid || steamId && o.rec.steam === steamId);
+    this.book.adopt(hello.pid, hello.key, hello.old);
+    const known = this.book.find(hello.pid), again = [...this.players.values()].find((o) => o.rec === known || steamId && o.rec.steam === steamId);
     if (!again && this.players.size >= this.max) return { deny: "full" };
     const rec = this.book.login(hello.pid, hello.key, cleanName(hello.name), canCreate, steamId);
     if (!rec) return { deny: "auth" };
@@ -4800,7 +4820,7 @@ var MAX_PER_IP = 8;
 var RATE = { fill: 90, burst: 240 };
 var HELLO_TIMEOUT = 1e4;
 var NEW_PER_HOUR = 30;
-async function startServer({ http: makeHttp, port, name, max, motd, password = "", official = false, verifySteam = null, io, log = console.log }) {
+async function startServer({ http: makeHttp, port, name, max, motd, password = "", official = false, verifySteam = null, identity: identity2 = null, io, log = console.log }) {
   const book = await new PlayerBook({ io, log }).open();
   const rooms = new Rooms({ name, max, motd, password, book, log });
   const http2 = makeHttp(() => ({ game: "palien", name, players: rooms.players.size, max, version: PROTOCOL, locked: !!password, official, motd }));
@@ -4835,7 +4855,7 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
     ws.on("pong", () => ws.alive = true);
     ws.on("error", () => {
     });
-    let greeted = false;
+    let greeted = false, proved = false;
     ws.on("message", async (raw, binary) => {
       if (binary) return;
       const now = performance.now();
@@ -4850,6 +4870,7 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
       }
       if (!Array.isArray(msg) || typeof msg[0] !== "string") return;
       if (!player) {
+        if (msg[0] === "who" && identity2 && !proved) return proved = true, ws.send(JSON.stringify(["iam", identity2.prove(msg[1], ip)]));
         if (msg[0] !== "hello" || greeted) return;
         greeted = true;
         clearTimeout(helloT);
@@ -4904,6 +4925,10 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
     }
   };
 }
+
+// server/identity.mjs
+import crypto from "node:crypto";
+import fs2 from "node:fs";
 
 // server/router-port.mjs
 import dgram from "node:dgram";
@@ -5048,19 +5073,44 @@ async function openRouterPort(port, { ips = localIps().filter(isPrivate), ssdp =
   };
 }
 
+// server/identity.mjs
+function isOwn(me, host, port, ip) {
+  if (isPrivate(host) || host === "localhost") return isPrivate(ip) && port === me.port && (/^(localhost|127\.0\.0\.1)$/.test(host) || me.locals.includes(host));
+  return (port === me.port || port === me.external) && (me.locals.includes(host) || !!me.outside && host === me.outside);
+}
+function identity(file, owns) {
+  let key;
+  try {
+    key = crypto.createPrivateKey(fs2.readFileSync(file));
+  } catch (e) {
+    if (e.code !== "ENOENT") throw new Error(`${file}: ${e.message}`);
+    key = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+    fs2.writeFileSync(file, key.export({ type: "pkcs8", format: "pem" }), { mode: 384 });
+  }
+  const n = Buffer.from(key.export({ format: "jwk" }).n, "base64url").toString("hex");
+  return {
+    n,
+    prove(q, ip) {
+      const nonce = q?.nonce, host = q?.host, m = /^([a-z0-9.-]{1,80}):(\d{1,5})$/.exec(host);
+      if (typeof nonce !== "string" || !/^[a-f0-9]{32}$/.test(nonce) || !m || !owns(m[1], +m[2], ip)) return null;
+      return { n, sig: crypto.sign("sha256", Buffer.from(`palien|${nonce}|${host}`), key).toString("hex") };
+    }
+  };
+}
+
 // server/public/http.mjs
 import http from "node:http";
 var esc = (s) => String(s).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
-var page = (s, play) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(s.name)} - Palien server</title>
+var page = (s) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(s.name)} - Palien server</title>
 <style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#18223f;color:#e3ebff;font:16px/1.5 system-ui,sans-serif}main{max-width:440px;margin:20px;padding:26px 30px;border-radius:20px;background:#2b3a61;text-align:center}h1{margin:0 0 4px}a{display:inline-block;margin-top:10px;padding:11px 24px;border-radius:12px;background:#f2b52a;color:#3a2200;font-weight:700;text-decoration:none}small{color:#a8b8d8}</style>
 <main><h1>${esc(s.name)}</h1><p>${s.players} / ${s.max} players online${s.locked ? " &middot; password required" : ""}</p>${s.motd ? `<p>${esc(s.motd)}</p>` : ""}
-${play ? `<a href="${esc(play)}">Play Palien</a>` : ""}<p><small>This is a community server for the game Palien. Open the game, choose Multiplayer and pick this server from the list, or type its address.</small></p></main></html>`;
-var createHttp = (playUrl) => (status) => http.createServer((req, res) => {
+<a href="${STORE_URL}">Palien on Steam</a><p><small>${s.official ? "This is the official Palien server. Open the game, choose Multiplayer and press Join." : "This is a community server for the game Palien. Open the game, choose Multiplayer and pick this server from the list, or type its address."}</small></p></main></html>`;
+var createHttp = (status) => http.createServer((req, res) => {
   const url = String(req.url).split("?")[0];
   const send = (code, type, body, head = {}) => (res.writeHead(code, { "Content-Type": `${type}; charset=utf-8`, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", ...head }), res.end(req.method === "HEAD" ? void 0 : body));
   if (req.method !== "GET" && req.method !== "HEAD") return send(405, "text/plain", "Method not allowed");
   if (url === "/api/status") return send(200, "application/json", JSON.stringify(status()), { "Access-Control-Allow-Origin": "*" });
-  if (url === "/") return send(200, "text/html", page(status(), playUrl(req.headers.host)));
+  if (url === "/") return send(200, "text/html", page(status()));
   return send(404, "text/plain", "Not found");
 });
 
@@ -5096,7 +5146,7 @@ var clean = (d) => ({
 function readConfig() {
   let text;
   try {
-    text = fs2.readFileSync(CONFIG, "utf8").replace(/^\uFEFF/, "");
+    text = fs3.readFileSync(CONFIG, "utf8").replace(/^\uFEFF/, "");
   } catch {
     return null;
   }
@@ -5119,7 +5169,7 @@ async function setup() {
   d.welcomeMessage = await ask("Welcome message (optional)", "");
   d.password = await ask("Password (leave empty for a public server)", "");
   const cfg = clean(d);
-  fs2.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));
+  fs3.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));
   say(green("\n   Saved: ") + CONFIG);
   say(dim("   Edit this file later to change settings, or delete it to be asked again."));
   return cfg;
@@ -5144,10 +5194,10 @@ async function firewall(port) {
 }
 function backup() {
   try {
-    if (!fs2.existsSync(PLAYERS) || !fs2.readdirSync(PLAYERS).length) return null;
+    if (!fs3.existsSync(PLAYERS) || !fs3.readdirSync(PLAYERS).length) return null;
     const d = /* @__PURE__ */ new Date(), to = path2.join(BACKUPS, `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`);
-    fs2.cpSync(PLAYERS, to, { recursive: true });
-    for (const old of fs2.readdirSync(BACKUPS).filter((f) => /^\d{4}-\d\d-\d\d$/.test(f)).sort().slice(0, -7)) fs2.rmSync(path2.join(BACKUPS, old), { recursive: true, force: true });
+    fs3.cpSync(PLAYERS, to, { recursive: true });
+    for (const old of fs3.readdirSync(BACKUPS).filter((f) => /^\d{4}-\d\d-\d\d$/.test(f)).sort().slice(0, -7)) fs3.rmSync(path2.join(BACKUPS, old), { recursive: true, force: true });
     return to;
   } catch (e) {
     say(yellow(`  ! Backup failed: ${e.message}`));
@@ -5234,7 +5284,13 @@ async function guide(cfg, port, admins, router) {
  ${bold("2)")} Players join from the game: ${bold("Multiplayer > Server List")}, or by typing this address:
 `);
   say(`        ${cyan(bold(short(ip, router?.ok ? router.external : port)))}`);
-  if (ips[0] && ips[0] !== ip) say(dim(`        Same network: ${short(ips[0])}`));
+  if (ips[0] && ips[0] !== ip) {
+    const lan = router?.svc?.local ?? ips[0];
+    say(`      Playing on this computer or in the same home? Use this one instead:
+`);
+    say(`        ${cyan(bold(short(lan)))}`);
+    say(dim("      Most home routers do not let you use the first address from inside your home."));
+  }
   say(`
  ${bold("3)")} ${admins.list().length ? "Server admins" : bold("Make yourself admin")}
 `);
@@ -5322,10 +5378,16 @@ async function main() {
   const log = (s) => say(`${dim((/* @__PURE__ */ new Date()).toLocaleTimeString("en-GB"))} ${s}`);
   findMaster().catch(() => {
   });
-  let server;
+  let server, router = null, seenAs = null;
+  const owns = (host, port, ip) => {
+    const r = router?.state();
+    return isOwn({ port: server.port, external: r?.ok ? r.external : null, locals: localIps(), outside: r?.ip || seenAs || outside }, host, port, ip);
+  };
+  let outside = null;
+  const look = async () => outside = await publicIp() ?? outside;
   try {
-    const http2 = createHttp((host) => master.url ? `${master.url}/?join=${encodeURIComponent(host ?? "")}` : null);
-    server = await startServer({ http: http2, port: cfg.port, name: cfg.serverName, max: cfg.maxPlayers, motd: cfg.welcomeMessage, password: cfg.password, io: fileIo(PLAYERS), log });
+    fs3.mkdirSync(PLAYERS, { recursive: true });
+    server = await startServer({ http: createHttp, port: cfg.port, name: cfg.serverName, max: cfg.maxPlayers, motd: cfg.welcomeMessage, password: cfg.password, identity: identity(path2.join(PLAYERS, "server-identity.key"), owns), io: fileIo(PLAYERS), log });
   } catch (e) {
     if (e.code === "EADDRINUSE") say(red(`
  ! Port ${cfg.port} is already in use.`) + ' Is the server already running in another window?\n   If not, change "port" in settings.json (for example 7778).');
@@ -5334,7 +5396,9 @@ async function main() {
   }
   backup();
   setInterval(async () => (await server.rooms.book.flush(), backup()), 24 * 36e5);
-  let stopping = false, router = null;
+  look();
+  setInterval(look, 6e5).unref();
+  let stopping = false;
   const stop = async () => {
     if (stopping) return;
     stopping = true;
@@ -5357,7 +5421,8 @@ async function main() {
   if (cfg.showInServerList)
     announcer({
       master: findMaster,
-      info: () => ({ port: router?.state().ok ? router.state().external : server.port, name: cfg.serverName, max: cfg.maxPlayers, players: server.rooms.players.size, version: PROTOCOL, locked: !!cfg.password, motd: cfg.welcomeMessage }),
+      info: () => ({ port: router?.state().ok ? router.state().external : server.port, name: cfg.serverName, max: cfg.maxPlayers, players: server.rooms.players.size, version: PROTOCOL, locked: !!cfg.password, motd: cfg.welcomeMessage, lan: `${router?.state().svc?.local ?? localIps().find(isPrivate) ?? ""}:${server.port}` }),
+      onReply: (r) => seenAs = r.address?.split(":")[0] ?? seenAs,
       onState: (r) => listState(r, server.port, router?.state())
     });
 }
