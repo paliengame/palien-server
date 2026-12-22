@@ -2,3 +2,5 @@ players/
 backups/
 settings.json
 node/
+palien-server.old.mjs
+palien-server.new.mjs

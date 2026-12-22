@@ -67,6 +67,7 @@ players/
 - A copy is made in `backups/` every day, and the last 7 days are kept.
 - **Do not delete the `players` folder.** Take it with you when you move the server to another machine.
 - `server-identity.key` in the same folder is your server's permanent identity. Thanks to it, players keep their characters even when your IP address changes. Never share this file.
+- `_market.json` holds the player market: listings and mail waiting for players.
 - To restore a backup: stop the server, copy the files from `backups/<date>/` into `players/`, start the server.
 - Stop the server before editing a file by hand.
 - **Gold cannot be edited.** Gold and items bought with Gold belong to the player's Steam account and are not stored on servers. If you write them into a player file, the server removes them and the game ignores them. In-game money (`$`) can be edited. Timed items such as Angel Wings can never last longer than their normal time.
@@ -86,6 +87,7 @@ Edit `settings.json` and restart the server. Delete the file to answer the quest
 | `password` | Leave empty for a public server |
 | `showInServerList` | `false` hides the server from the in-game list |
 | `openRouterPort` | `false` stops the server from opening the port on your home router |
+| `autoUpdate` | `false` turns off automatic updates at start |
 
 ## Commands
 
@@ -105,7 +107,12 @@ Type these in the server window:
 
 ## Updating
 
-Stop the server, copy the files of the new version over the old ones and start it again. `players`, `backups` and `settings.json` are not part of the download, so they stay as they are.
+**The server updates itself.** Close the window and open `start-server.bat` again: if a new version is out, it is downloaded and installed before the server starts. The window also tells you when a new version appears while the server is running. Your settings, players and backups are never touched.
+
+- Every update is signed. The server only installs files with the correct signature, checks that they run on your computer first and keeps the old program as `palien-server.old.mjs`.
+- No internet, or something went wrong? The version you have starts as usual.
+- To update by hand instead, set `autoUpdate` to `false`, download the new version and copy its files over the old ones.
+- **Versions 1.2.1 and older cannot update themselves yet.** Download version 1.3.0 once; from then on it is automatic.
 
 ## Troubleshooting
 

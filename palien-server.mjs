@@ -1,4 +1,4 @@
-// Palien community server 1.2.1 - https://github.com/paliengame/palien-server
+// Palien community server 1.3.0 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -3860,9 +3860,9 @@ var require_websocket_server = __commonJS({
 });
 
 // server/public/server.mjs
-import { execFileSync, spawnSync } from "node:child_process";
-import fs3 from "node:fs";
-import path2 from "node:path";
+import { execFileSync as execFileSync2, spawnSync as spawnSync2 } from "node:child_process";
+import fs4 from "node:fs";
+import path3 from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 
@@ -3875,9 +3875,13 @@ var SAVE_MAX = 15e4;
 var PARTY_MAX = 5;
 var TRADE_SLOTS = 12;
 var TRADE_RANGE = 14;
+var DUEL = { count: 3.5, time: 180, range: 45, rate: 8, scale: 0.4, cap: 0.2 };
+var MARKET = { commission: 0.03, stallTime: 24 * 3600 * 1e3, maxListings: 8 };
+var FEATURES = ["duel", "market"];
 var ASK_TIME = 30;
 var STEAM_ONLY = /^(vip_|auto_hunt_)/;
 var WORLDS = ["overworld", "nether", "ice"];
+var F = { ALIVE: 1, WEAPON: 2, FLY: 4, SWIM: 8, MOVE: 16, WALK: 32, SAFE: 64, HIDDEN: 128, GROUND: 256, ONCE: 512 };
 
 // src/net/registry.js
 var REPO = "paliengame/palien-server";
@@ -3952,6 +3956,7 @@ var T = {
   badMessage: (type, why) => `! Could not handle message (${type}): ${why}`,
   adminNow: (name) => `* ${name} is now an admin`,
   adminDid: (name, what) => `  [admin] ${name}: ${what}`,
+  market: (who, what, seller, price) => `  Market: ${who} <- ${what} (${seller}, ${price} $)`,
   trade: (a, x, b, y) => `  Trade: ${a} [${x}] <-> ${b} [${y}]`
 };
 
@@ -4021,6 +4026,10 @@ var PlayerBook = class {
   }
   async open() {
     for (const { file, text } of await this.io.load()) {
+      if (file === "_market.json") {
+        this.marketText = text;
+        continue;
+      }
       try {
         const r = JSON.parse(text.replace(/^\uFEFF/, ""));
         if (typeof r.pid !== "string" || typeof r.name !== "string" || this.byPid.has(r.pid)) throw new Error(T.badRecord);
@@ -4235,7 +4244,7 @@ var Admins = class {
 var SHARE_RANGE = 60;
 var FRIENDS_MAX = 100;
 var WAIT_AFTER_NO = 15e3;
-var KINDS = ["trade", "party", "friend"];
+var KINDS = ["trade", "party", "friend", "duel"];
 var dist = (a, b) => a.pose && b.pose ? Math.hypot(a.pose[0] - b.pose[0], a.pose[2] - b.pose[2]) : Infinity;
 var Social = class {
   constructor(rooms) {
@@ -4319,7 +4328,13 @@ var Social = class {
     if (kind === "trade") {
       if (p.trade) return;
       if (to.trade) return this.err(p, "busy", to.name);
+      if (p.duel || to.duel) return this.err(p, "dueling", to.name);
       if (p.room !== to.room || dist(p, to) > TRADE_RANGE) return this.err(p, "far", to.name);
+    }
+    if (kind === "duel") {
+      if (p.duel) return;
+      const why = this._duelOff(p, to);
+      if (why) return this.err(p, why, to.name);
     }
     for (const a2 of this.asks.values()) if (a2.kind === kind && a2.from === to && a2.to === p) return this._answer(p, { id: a2.id, ok: true });
     const mine = [...this.asks.values()].filter((a2) => a2.from === p);
@@ -4329,6 +4344,12 @@ var Social = class {
     this.asks.set(a.id, a);
     to.send(pack("asked", { id: a.id, kind, from: p.id, name: p.name, level: p.level }));
     p.send(pack("social", { kind: "sent", what: kind, name: to.name }));
+  }
+  _duelOff(p, to) {
+    if (to.duel) return "dueling";
+    if (to.trade) return "busy";
+    if (p.room !== to.room || dist(p, to) > TRADE_RANGE) return "far";
+    return [p, to].every((o) => o.pose[8] & F.ALIVE && !(o.pose[8] & F.HIDDEN)) ? null : "dead";
   }
   _answer(p, d) {
     const a = isObj(d) && this.asks.get(d.id);
@@ -4342,6 +4363,10 @@ var Social = class {
     }
     if (kind === "friend") return this._befriend(from, p);
     if (kind === "party") return this._joinParty(from, p);
+    if (kind === "duel") {
+      const why = p.duel || from.duel ? "dueling" : p.trade ? "busy" : this._duelOff(p, from);
+      return why ? (this.err(p, why, from.name), this.err(from, why, p.name)) : this.rooms.duels.open(from, p);
+    }
     if (p.trade || from.trade) return this.err(p, "busy", from.name);
     if (p.room !== from.room || dist(p, from) > TRADE_RANGE) return this.err(p, "far", from.name), this.err(from, "far", p.name);
     this.rooms.trades.open(from, p);
@@ -4563,6 +4588,184 @@ var Trades = class {
   }
 };
 
+// server/duel.mjs
+var Duels = class {
+  constructor(rooms) {
+    this.rooms = rooms;
+    this.list = /* @__PURE__ */ new Set();
+  }
+  open(a, b) {
+    const now = this.rooms.now();
+    const d = { a, b, start: now + DUEL.count * 1e3, until: now + (DUEL.count + DUEL.time) * 1e3, hits: /* @__PURE__ */ new Map([[a, []], [b, []]]) };
+    a.duel = b.duel = d;
+    this.list.add(d);
+    a.send(pack("duel", { id: b.id, name: b.name, level: b.level }));
+    b.send(pack("duel", { id: a.id, name: a.name, level: a.level }));
+    this.rooms._room(a.room, pack("dnote", { kind: "start", a: a.name, b: b.name }));
+  }
+  end(d, winner, why) {
+    if (!this.list.delete(d)) return;
+    d.a.duel = d.b.duel = null;
+    const loser = winner && (winner === d.a ? d.b : d.a), text = pack("dend", { why, win: winner?.id ?? 0, name: winner?.name });
+    for (const p of [d.a, d.b]) p.send(text);
+    if (winner) this.rooms._room(winner.room ?? loser.room, pack("dnote", { kind: "win", a: winner.name, b: loser.name }));
+  }
+  cancel(p, why = "left") {
+    if (p.duel) this.end(p.duel, p.duel.a === p ? p.duel.b : p.duel.a, why);
+  }
+  tick() {
+    const now = this.rooms.now();
+    for (const d of this.list) {
+      if (dist(d.a, d.b) > DUEL.range) this.end(d, null, "far");
+      else if (now > d.until) {
+        const [x, y] = [d.a, d.b].map((p) => p.pose?.[7] ?? 0);
+        this.end(d, x === y ? null : x > y ? d.a : d.b, "time");
+      }
+    }
+  }
+  handle(p, type, m) {
+    if (!["dhit", "ddealt", "dlose", "dquit"].includes(type)) return false;
+    const d = p.duel;
+    if (!d) return true;
+    const foe = d.a === p ? d.b : d.a, now = this.rooms.now();
+    if (type === "dquit" || type === "dlose") return this.end(d, foe, type === "dquit" ? "quit" : "ko"), true;
+    if (now < d.start - 150 || !Array.isArray(m) || !m.every(Number.isFinite)) return true;
+    if (type === "ddealt") return foe.send(pack("ddealt", [num(m[0], 0, 1e6), num(m[1], 1, 2)])), true;
+    const l = d.hits.get(p).filter((t) => now - t < 1e3);
+    d.hits.set(p, l);
+    if (l.length >= DUEL.rate || dist(p, foe) > (m[2] === 2 ? DUEL.range : 9) || !(foe.pose?.[8] & F.ALIVE)) return true;
+    l.push(now);
+    foe.send(pack("dhurt", [num(m[0], 1, 1e5), num(m[1], 1, 2)]));
+    return true;
+  }
+};
+
+// server/market.mjs
+var MARKET_FILE = "_market.json";
+var ID_RE2 = /^[\w+-]{1,48}$/;
+var TOTAL_MAX = 600;
+var uid = () => Math.random().toString(36).slice(2, 12);
+var Market = class {
+  constructor(rooms) {
+    this.rooms = rooms;
+    this.list = [];
+    this.mail = {};
+    this.stalls = {};
+    try {
+      const d = JSON.parse(rooms.book.marketText || "null");
+      if (Array.isArray(d?.list) && isObj(d.mail) && isObj(d.stalls)) Object.assign(this, { list: d.list, mail: d.mail, stalls: d.stalls });
+    } catch (e) {
+      rooms.log(T.skipped(MARKET_FILE, e.message));
+    }
+    this.slowT = 0;
+  }
+  _save() {
+    const { book } = this.rooms;
+    book.queue = book.queue.then(() => book.io.write(MARKET_FILE, JSON.stringify({ list: this.list, mail: this.mail, stalls: this.stalls }))).catch((e) => this.rooms.log(T.writeFailed(MARKET_FILE, e.message)));
+  }
+  _mail(pid) {
+    return this.mail[pid] ??= { money: 0, items: [], notes: [] };
+  }
+  _online(pid) {
+    for (const p of this.rooms.players.values()) if (p.pid === pid) return p;
+    return null;
+  }
+  _show(p) {
+    const { money, items, notes } = this.mail[p.pid] ?? { money: 0, items: [], notes: [] };
+    p.send(pack("market", { list: this.list.map(({ pid, ...l }) => pid === p.pid ? { ...l, own: true } : l), mail: { money, items, notes }, stall: this.stalls[p.pid] ?? 0, now: Date.now() }));
+  }
+  online(p) {
+    const m = this.mail[p.pid];
+    if (m?.money || m?.items.length || this.stalls[p.pid]) this._show(p);
+  }
+  _changed() {
+    this._save();
+    for (const p of this.rooms.players.values()) if (p.market) this._show(p);
+  }
+  tick() {
+    const now = Date.now();
+    if (now < this.slowT) return;
+    this.slowT = now + 5e3;
+    const old = this.list.filter((l) => l.until <= now);
+    if (!old.length) return;
+    this.list = this.list.filter((l) => l.until > now);
+    for (const l of old) this._mail(l.pid).items.push(l.left === void 0 ? [l.item, l.qty] : [l.item, l.qty, l.left]);
+    for (const [pid, t] of Object.entries(this.stalls)) if (t <= now) delete this.stalls[pid];
+    this._changed();
+  }
+  err(p, code) {
+    p.send(pack("merr", code));
+    this._show(p);
+  }
+  _take(p, save, items, money, kind, got) {
+    const bag = takeFromBag(save.inventory.bag, items);
+    if (!bag || save.money < money) return this.err(p, "missing"), false;
+    const { rec } = p;
+    save.inventory.bag = bag;
+    save.money -= money;
+    rec.save = save;
+    rec.rev++;
+    if (got) rec.inbox.push(got);
+    this.rooms.book.touch(rec);
+    this.rooms.book.flush();
+    p.send(pack("mdone", { kind, rev: rec.rev, gone: { items, money }, got }));
+    return true;
+  }
+  _give(p, items, money) {
+    const got = { id: `m${uid()}`, from: "", items, money };
+    p.rec.inbox.push(got);
+    this.rooms.book.touch(p.rec);
+    this.rooms.book.flush();
+    p.send(pack("mgot", got));
+  }
+  handle(p, type, d) {
+    if (!["mget", "mbye", "mlist", "mbuy", "mcancel", "mclaim"].includes(type)) return false;
+    if (type === "mbye") return p.market = false, true;
+    if (type === "mget") return p.market = true, this._show(p), true;
+    if (p.trade) return this.err(p, "busy"), true;
+    const now = Date.now();
+    if (type === "mclaim") {
+      const m2 = this.mail[p.pid];
+      if (!m2 || !m2.money && !m2.items.length) return this._show(p), true;
+      const { items, money } = m2;
+      m2.items = [];
+      m2.money = 0;
+      this._give(p, items, money);
+      return this._changed(), true;
+    }
+    if (type === "mcancel") {
+      const l2 = this.list.find((x) => x.id === d && x.pid === p.pid);
+      if (!l2) return this.err(p, "gone"), true;
+      this.list = this.list.filter((x) => x !== l2);
+      this._give(p, [l2.left === void 0 ? [l2.item, l2.qty] : [l2.item, l2.qty, l2.left]], 0);
+      return this._changed(), true;
+    }
+    const save = isObj(d) && d.rev === p.rec.rev && cleanSave(d.data);
+    if (!save) return this.err(p, "retry"), true;
+    if (type === "mlist") {
+      const [id, qty, left] = Array.isArray(d.item) ? d.item : [], price = d.price;
+      if (typeof id !== "string" || !ID_RE2.test(id) || STEAM_ONLY.test(id) || !Number.isInteger(qty) || qty < 1 || qty > 1e6 || !Number.isInteger(price) || price < 1 || price > 1e9) return this.err(p, "bad"), true;
+      if (this.list.length >= TOTAL_MAX || this.list.filter((l2) => l2.pid === p.pid).length >= MARKET.maxListings) return this.err(p, "full"), true;
+      const item = Number.isFinite(left) ? [id, qty, Math.round(left)] : [id, qty];
+      if (!this._take(p, save, [item], 0, "list", null)) return true;
+      if (!(this.stalls[p.pid] > now)) this.stalls[p.pid] = now + MARKET.stallTime;
+      this.list.push({ id: uid(), pid: p.pid, name: p.name, item: id, qty, left: item[2], price, until: this.stalls[p.pid] });
+      return this._changed(), true;
+    }
+    const l = this.list.find((x) => x.id === d.id && x.until > now);
+    if (!l) return this.err(p, "gone"), true;
+    if (l.pid === p.pid) return this.err(p, "own"), true;
+    if (!this._take(p, save, [], l.price, "buy", { id: `m${uid()}`, from: l.name, items: [l.left === void 0 ? [l.item, l.qty] : [l.item, l.qty, l.left]], money: 0 })) return true;
+    this.list = this.list.filter((x) => x !== l);
+    const net = Math.floor(l.price * (1 - MARKET.commission)), m = this._mail(l.pid);
+    m.money += net;
+    m.notes = [{ at: now, item: l.item, qty: l.qty, net, buyer: p.name }, ...m.notes].slice(0, 20);
+    this._online(l.pid)?.send(pack("msold", { item: l.item, qty: l.qty, net, buyer: p.name }));
+    this.rooms.log(T.market(p.name, `${l.qty}× ${l.item}`, l.name, l.price));
+    return this._changed(), true;
+  }
+};
+
 // server/rooms.mjs
 var HOST_TIMEOUT = 1600;
 var TICK = 66;
@@ -4605,6 +4808,8 @@ var Rooms = class {
     this.worlds = new Map(WORLDS.map((w) => [w, { id: w, players: /* @__PURE__ */ new Set(), host: null, hostT: 0, meteors: null, meteorsT: 0 }]));
     this.social = new Social(this);
     this.trades = new Trades(this);
+    this.duels = new Duels(this);
+    this.market = new Market(this);
     this.admins = new Admins(this);
     this.timer = setInterval(() => this.tick(), TICK);
   }
@@ -4635,10 +4840,11 @@ var Rooms = class {
     const { name } = rec;
     const p = { id: this.nextId++, name, pid: rec.pid, rec, drop, level: rec.save?.level ?? 1, look: cleanLook(rec.save ? rec.save.inventory.equipped : hello.look), skin: cleanSkin(hello.skin), skinRev: 1, send, room: null, pose: null, dirty: false, busy: false, seen: /* @__PURE__ */ new Map() };
     this.players.set(p.id, p);
-    p.send(pack("welcome", { id: p.id, name: p.name, max: this.max, server: this.name, motd: this.motd, rev: rec.rev, save: rec.save, inbox: rec.inbox, admin: !!rec.admin }));
+    p.send(pack("welcome", { id: p.id, name: p.name, max: this.max, server: this.name, motd: this.motd, rev: rec.rev, save: rec.save, inbox: rec.inbox, admin: !!rec.admin, feat: FEATURES }));
     this._all(pack("note", { kind: "join", name: p.name }), p);
     this._list();
     this.social.online(p);
+    this.market.online(p);
     this.log(T.joined(p.name, this.players.size, this.max));
     return p;
   }
@@ -4662,6 +4868,7 @@ var Rooms = class {
     const room = p.room;
     if (!room) return;
     this.trades.cancel(p, "far");
+    this.duels.cancel(p);
     p.room = null;
     p.pose = null;
     room.players.delete(p);
@@ -4690,6 +4897,8 @@ var Rooms = class {
   tick() {
     this.social.tick();
     this.trades.tick();
+    this.duels.tick();
+    this.market.tick();
     for (const room of this.worlds.values()) {
       if (!room.players.size) continue;
       if (room.players.size > 1 && this.now() - room.hostT > HOST_TIMEOUT) {
@@ -4740,7 +4949,7 @@ var Rooms = class {
       case "save":
         return this._save(p, d);
     }
-    if (this.admins.handle(p, type, d) || this.social.handle(p, type, d) || this.trades.handle(p, type, d)) return;
+    if (this.admins.handle(p, type, d) || this.social.handle(p, type, d) || this.trades.handle(p, type, d) || this.duels.handle(p, type, d) || this.market.handle(p, type, d)) return;
     if (!room) return;
     switch (type) {
       case "p": {
@@ -4755,6 +4964,9 @@ var Rooms = class {
         return;
       case "shot":
         if (Array.isArray(d) && d.length === 7 && d.every(Number.isFinite)) this._room(room, pack("shot", [p.id, ...d]), p);
+        return;
+      case "fx":
+        if (Array.isArray(d) && d.length === 5 && d.every(Number.isFinite)) this._room(room, pack("fx", [p.id, d[0] ? 1 : 0, d[1] | 0, num(d[2] | 0, 0, 2), num(d[3], 1, 2), num(d[4], -1, 1)]), p);
         return;
       case "sync":
         if (!host) room.host?.send(pack("sync", p.id));
@@ -5098,6 +5310,92 @@ function identity(file, owns) {
   };
 }
 
+// server/update.mjs
+import { execFileSync, spawnSync } from "node:child_process";
+import crypto2 from "node:crypto";
+import fs3 from "node:fs";
+import path2 from "node:path";
+var UPDATE_KEY = "MCowBQYDK2VwAyEArNXr94VZpNidYyt59OSTSgtFwzN9ExnJEXqI+TwYNEA=";
+var BIG = 2e7;
+function newer(a, b) {
+  const [x, y] = [a, b].map((v) => String(v).split(".").map((n) => parseInt(n, 10) || 0));
+  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+  return false;
+}
+var signed = (kit, version, hash) => Buffer.from(`palien-update
+${kit}
+${version}
+${hash}`);
+var sha2562 = (buf) => crypto2.createHash("sha256").update(buf).digest("hex");
+function unlock(buf, key) {
+  const d = crypto2.createDecipheriv("aes-256-gcm", Buffer.from(key, "base64"), buf.subarray(0, 12));
+  d.setAuthTag(buf.subarray(12, 28));
+  return Buffer.concat([d.update(buf.subarray(28)), d.final()]);
+}
+var get = async (url, ms) => {
+  const r = await fetch(url, { signal: AbortSignal.timeout(ms), cache: "no-store" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r;
+};
+var Updater = class {
+  constructor({ kit, version, file, url, key = null, publicKey = UPDATE_KEY }) {
+    Object.assign(this, { kit, version, file, url, key, publicKey });
+  }
+  async check() {
+    const m = await (await get(this.url, 6e3)).json();
+    if (typeof m?.version !== "string" || !/^\d+\.\d+\.\d+$/.test(m.version) || !newer(m.version, this.version)) return null;
+    const pub = crypto2.createPublicKey({ key: Buffer.from(this.publicKey, "base64"), format: "der", type: "spki" });
+    if (!/^[a-f0-9]{64}$/.test(m.sha256) || !crypto2.verify(null, signed(this.kit, m.version, m.sha256), pub, Buffer.from(String(m.sig), "base64"))) throw new Error("bad signature");
+    return m;
+  }
+  async install(m) {
+    let data = Buffer.from(await (await get(new URL(m.file, this.url), 6e4)).arrayBuffer());
+    if (data.length > BIG) throw new Error("file too large");
+    if (this.key) data = unlock(data, this.key);
+    if (sha2562(data) !== m.sha256) throw new Error("checksum mismatch");
+    const next = this.file.replace(/\.mjs$/, ".new.mjs"), old = this.file.replace(/\.mjs$/, ".old.mjs");
+    fs3.writeFileSync(next, data);
+    try {
+      const said = execFileSync(process.execPath, [next, "--version"], { timeout: 2e4, windowsHide: true, cwd: path2.dirname(this.file) }).toString().trim();
+      if (said !== m.version) throw new Error(`unexpected version ${said.slice(0, 20)}`);
+      fs3.copyFileSync(this.file, old);
+      fs3.renameSync(next, this.file);
+    } catch (e) {
+      fs3.rmSync(next, { force: true });
+      throw e;
+    }
+  }
+  restart() {
+    for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => {
+    });
+    process.exit(spawnSync(process.execPath, [this.file, ...process.argv.slice(2)], { stdio: "inherit" }).status ?? 1);
+  }
+  async atStart(say2) {
+    let m;
+    try {
+      m = await this.check();
+    } catch (e) {
+      return void say2.failed?.(e.message, false);
+    }
+    if (!m) return;
+    say2.found(m.version);
+    try {
+      await this.install(m);
+    } catch (e) {
+      return void say2.failed?.(e.message, true);
+    }
+    say2.done(m.version);
+    this.restart();
+  }
+  watch(fn, every = 3 * 36e5) {
+    let told = this.version;
+    setInterval(async () => {
+      const m = await this.check().catch(() => null);
+      if (m && newer(m.version, told)) told = m.version, fn(m.version);
+    }, every).unref();
+  }
+};
+
 // server/public/http.mjs
 import http from "node:http";
 var esc = (s) => String(s).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
@@ -5115,13 +5413,15 @@ var createHttp = (status) => http.createServer((req, res) => {
 });
 
 // server/public/server.mjs
-var HERE = path2.dirname(fileURLToPath(import.meta.url));
-var CONFIG = path2.join(HERE, "settings.json");
-var PLAYERS = path2.join(HERE, "players");
-var BACKUPS = path2.join(HERE, "backups");
+var VERSION = true ? "1.3.0" : null;
+if (process.argv.includes("--version")) console.log(VERSION), process.exit(0);
+var HERE = path3.dirname(fileURLToPath(import.meta.url));
+var CONFIG = path3.join(HERE, "settings.json");
+var PLAYERS = path3.join(HERE, "players");
+var BACKUPS = path3.join(HERE, "backups");
 var WIN = process.platform === "win32";
 var AUTO = process.argv.includes("--no-prompt");
-var DEFAULTS = { serverName: "My Palien Server", maxPlayers: 20, port: 7777, welcomeMessage: "", password: "", showInServerList: true, openRouterPort: true };
+var DEFAULTS = { serverName: "My Palien Server", maxPlayers: 20, port: 7777, welcomeMessage: "", password: "", showInServerList: true, openRouterPort: true, autoUpdate: true };
 var c = (n) => (s) => process.stdout.isTTY ? `\x1B[${n}m${s}\x1B[0m` : String(s);
 var bold = c("1");
 var green = c("32;1");
@@ -5131,7 +5431,7 @@ var red = c("31;1");
 var dim = c("90");
 var say = (...a) => console.log(...a);
 var line = () => say(dim("-".repeat(66)));
-var rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+var rl;
 var ask = async (q, def) => (await rl.question(`   ${q}${def !== "" ? dim(` [${def}]`) : ""}: `)).trim() || def;
 var validPort = (v) => Number.isInteger(+v) && +v > 0 && +v < 65536 ? +v : DEFAULTS.port;
 var clean = (d) => ({
@@ -5141,12 +5441,13 @@ var clean = (d) => ({
   welcomeMessage: String(d.welcomeMessage ?? "").slice(0, 180),
   password: String(d.password ?? "").slice(0, 40),
   showInServerList: d.showInServerList !== false,
-  openRouterPort: d.openRouterPort !== false
+  openRouterPort: d.openRouterPort !== false,
+  autoUpdate: d.autoUpdate !== false
 });
 function readConfig() {
   let text;
   try {
-    text = fs3.readFileSync(CONFIG, "utf8").replace(/^\uFEFF/, "");
+    text = fs4.readFileSync(CONFIG, "utf8").replace(/^\uFEFF/, "");
   } catch {
     return null;
   }
@@ -5169,13 +5470,13 @@ async function setup() {
   d.welcomeMessage = await ask("Welcome message (optional)", "");
   d.password = await ask("Password (leave empty for a public server)", "");
   const cfg = clean(d);
-  fs3.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));
+  fs4.writeFileSync(CONFIG, JSON.stringify(cfg, null, 2));
   say(green("\n   Saved: ") + CONFIG);
   say(dim("   Edit this file later to change settings, or delete it to be asked again."));
   return cfg;
 }
 var ruleName = (port) => `Palien Server ${port}`;
-var hasRule = (port) => spawnSync("netsh", ["advfirewall", "firewall", "show", "rule", `name=${ruleName(port)}`], { windowsHide: true }).status === 0;
+var hasRule = (port) => spawnSync2("netsh", ["advfirewall", "firewall", "show", "rule", `name=${ruleName(port)}`], { windowsHide: true }).status === 0;
 async function firewall(port) {
   if (!WIN || hasRule(port)) return;
   line();
@@ -5185,7 +5486,7 @@ async function firewall(port) {
   if (AUTO || /^n/i.test(await ask("Add the rule? (Y/N)", "Y"))) return say(yellow("   ! Not added - players may be unable to connect."));
   const args = `advfirewall firewall add rule name="${ruleName(port)}" dir=in action=allow protocol=TCP localport=${port}`;
   try {
-    execFileSync("powershell", ["-NoProfile", "-Command", `Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '${args}'`], { windowsHide: true, stdio: "ignore" });
+    execFileSync2("powershell", ["-NoProfile", "-Command", `Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '${args}'`], { windowsHide: true, stdio: "ignore" });
   } catch {
   }
   if (hasRule(port)) return say(green("   Rule added."));
@@ -5194,10 +5495,10 @@ async function firewall(port) {
 }
 function backup() {
   try {
-    if (!fs3.existsSync(PLAYERS) || !fs3.readdirSync(PLAYERS).length) return null;
-    const d = /* @__PURE__ */ new Date(), to = path2.join(BACKUPS, `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`);
-    fs3.cpSync(PLAYERS, to, { recursive: true });
-    for (const old of fs3.readdirSync(BACKUPS).filter((f) => /^\d{4}-\d\d-\d\d$/.test(f)).sort().slice(0, -7)) fs3.rmSync(path2.join(BACKUPS, old), { recursive: true, force: true });
+    if (!fs4.existsSync(PLAYERS) || !fs4.readdirSync(PLAYERS).length) return null;
+    const d = /* @__PURE__ */ new Date(), to = path3.join(BACKUPS, `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`);
+    fs4.cpSync(PLAYERS, to, { recursive: true });
+    for (const old of fs4.readdirSync(BACKUPS).filter((f) => /^\d{4}-\d\d-\d\d$/.test(f)).sort().slice(0, -7)) fs4.rmSync(path3.join(BACKUPS, old), { recursive: true, force: true });
     return to;
   } catch (e) {
     say(yellow(`  ! Backup failed: ${e.message}`));
@@ -5370,10 +5671,23 @@ function commands(server, cfg, stop, router) {
     }
   });
 }
+var updater = VERSION && new Updater({ kit: "palien-server", version: VERSION, file: fileURLToPath(import.meta.url), url: process.env.PALIEN_UPDATE_URL || `https://raw.githubusercontent.com/${REPO}/main/update.json` });
+async function update() {
+  if (!updater || process.argv.includes("--no-update")) return;
+  await updater.atStart({
+    found: (v) => say(`
+   New version ${bold(v)} is out. Updating...`),
+    done: (v) => say(green(`   Updated to ${v}.`) + " Your settings and players are untouched.\n"),
+    failed: (why, started) => say(started ? yellow(`   ! The update could not be installed (${why}). Starting the version you have.`) : dim(`   Could not check for updates (${why}).`))
+  });
+}
 async function main() {
   if (WIN) process.title = "Palien Server";
-  say(bold(cyan("\n   PALIEN COMMUNITY SERVER")) + dim(`   ${REPO_URL}`));
-  const cfg = readConfig() ?? (AUTO ? { ...DEFAULTS } : await setup());
+  say(bold(cyan("\n   PALIEN COMMUNITY SERVER")) + dim(`   ${VERSION ?? ""}   ${REPO_URL}`));
+  const known = readConfig();
+  if (known?.autoUpdate !== false) await update();
+  rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const cfg = known ?? (AUTO ? { ...DEFAULTS } : await setup());
   await firewall(cfg.port);
   const log = (s) => say(`${dim((/* @__PURE__ */ new Date()).toLocaleTimeString("en-GB"))} ${s}`);
   findMaster().catch(() => {
@@ -5386,8 +5700,8 @@ async function main() {
   let outside = null;
   const look = async () => outside = await publicIp() ?? outside;
   try {
-    fs3.mkdirSync(PLAYERS, { recursive: true });
-    server = await startServer({ http: createHttp, port: cfg.port, name: cfg.serverName, max: cfg.maxPlayers, motd: cfg.welcomeMessage, password: cfg.password, identity: identity(path2.join(PLAYERS, "server-identity.key"), owns), io: fileIo(PLAYERS), log });
+    fs4.mkdirSync(PLAYERS, { recursive: true });
+    server = await startServer({ http: createHttp, port: cfg.port, name: cfg.serverName, max: cfg.maxPlayers, motd: cfg.welcomeMessage, password: cfg.password, identity: identity(path3.join(PLAYERS, "server-identity.key"), owns), io: fileIo(PLAYERS), log });
   } catch (e) {
     if (e.code === "EADDRINUSE") say(red(`
  ! Port ${cfg.port} is already in use.`) + ' Is the server already running in another window?\n   If not, change "port" in settings.json (for example 7778).');
@@ -5418,6 +5732,7 @@ async function main() {
   }
   await guide(cfg, server.port, server.rooms.admins, router?.state());
   commands(server, cfg, stop, router);
+  if (cfg.autoUpdate) updater?.watch((v) => log(cyan(`Version ${v} is out. To update: type stop, then open start-server.bat again.`)));
   if (cfg.showInServerList)
     announcer({
       master: findMaster,
