@@ -31,6 +31,29 @@ Add `--no-prompt` to start without questions, for example from a service.
 - In the game: **Multiplayer → Server List**, then pick your server.
 - Or type your address at the bottom of the Multiplayer screen, for example `203.0.113.10`. Add the port if it is not 7777: `203.0.113.10:7778`.
 
+## Make yourself admin
+
+1. Start the server. The window shows a line like `/admin K7QM-4XPZ`.
+2. Join your server in the game, open the chat with **Enter** and type that line.
+
+That's it. The code works once and only you can see it. You stay admin after a restart or a name change.
+
+- **Make a friend admin:** type `admin PlayerName` in the server window. They must have joined your server at least once.
+- **Take it back:** `unadmin PlayerName`.
+- **Lost the code?** Type `admin` in the server window to get a new one.
+
+Admin commands in the game chat (type `/help` for the full list):
+
+| Command | What it does |
+| --- | --- |
+| `/announce <message>` | Write to everyone's chat in the server's name |
+| `/kick <player>`, `/ban <player>`, `/unban <player>` | Moderation. Also in the menu that opens with **F** next to a player |
+| `/tp <player>`, `/tp hell` | Teleport to a player or a world |
+| `/spawn <creature> [amount]`, `/meteor [level]` | Start an event for everyone nearby |
+| `/give <item> [amount]`, `/money <amount>`, `/level <level>`, `/heal`, `/god` | Change your own character |
+
+Admin rights count only on your server. **Admins cannot give Gold** or anything sold for Gold (VIP items, Auto Hunt, Angel Wings). Those can only be bought on Steam.
+
 ## Player data
 
 Every character on your server is one file on **your** computer:
@@ -46,8 +69,9 @@ players/
 - **Do not delete the `players` folder.** Take it with you when you move the server to another machine.
 - To restore a backup: stop the server, copy the files from `backups/<date>/` into `players/`, start the server.
 - Stop the server before editing a file by hand.
+- **Gold cannot be edited.** Gold and items bought with Gold belong to the player's Steam account and are not stored on servers. If you write them into a player file, the server removes them and the game ignores them. In-game money (`$`) can be edited. Timed items such as Angel Wings can never last longer than their normal time.
 
-Characters belong to one server. The key to a character is stored in the player's browser; players can move it to another computer with **Copy my profile code** in the game's profile menu.
+Characters belong to one server. In the Steam version, the key to a character is kept in the player's Steam Cloud, so it follows them to any computer. In the browser version it is stored in the browser, and players can move it with **Copy my profile code** in the profile menu.
 
 ## Settings
 
@@ -72,6 +96,7 @@ Type these in the server window:
 | `say <message>` | Write to everyone's chat |
 | `kick <player>` | Remove a player |
 | `ban <player>` / `unban <player>` | Block a player, or lift the ban |
+| `admin <player>` / `unadmin <player>` | Give or take admin rights. `admin` alone lists the admins and shows a code for you |
 | `transfer <old> > <new>` | Move a character to another registration, for players who lost their browser data |
 | `backup` | Back up the player files now |
 | `address` | Show the address again |

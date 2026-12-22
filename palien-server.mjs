@@ -1,4 +1,4 @@
-// Palien community server 1.0.0 - https://github.com/paliengame/palien-server
+// Palien community server 1.1.0 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -3877,6 +3877,7 @@ var PARTY_MAX = 5;
 var TRADE_SLOTS = 12;
 var TRADE_RANGE = 14;
 var ASK_TIME = 30;
+var STEAM_ONLY = /^(vip_|auto_hunt_)/;
 var WORLDS = ["overworld", "nether", "ice"];
 
 // src/net/registry.js
@@ -3947,6 +3948,8 @@ var T = {
   left: (name, n, max) => `- ${name} left (${n}/${max})`,
   badSave: (name) => `! ${name}: invalid save ignored`,
   badMessage: (type, why) => `! Could not handle message (${type}): ${why}`,
+  adminNow: (name) => `* ${name} is now an admin`,
+  adminDid: (name, what) => `  [admin] ${name}: ${what}`,
   trade: (a, x, b, y) => `  Trade: ${a} [${x}] <-> ${b} [${y}]`
 };
 
@@ -4060,9 +4063,17 @@ var PlayerBook = class {
     for (const r of this.byPid.values()) if (r.friends.includes(from.pid)) r.friends = [...new Set(r.friends.map((p) => p === from.pid ? to.pid : p))].filter((p) => p !== r.pid), this.dirty.add(r);
     this.dirty.add(from).add(to);
   }
-  login(pid, key, name, canCreate = () => true) {
+  login(pid, key, name, canCreate = () => true, steamId) {
     const hash = sha256(key);
     let r = this.byPid.get(pid);
+    if (steamId) {
+      const own = [...this.byPid.values()].find((x) => x.steam === steamId);
+      if (own) {
+        if (own.want !== name) this._rename(own, name);
+        return this.touch(own), own;
+      }
+      if (r?.steam) return null;
+    } else if (r?.steam) return null;
     if (r) {
       if (r.key !== hash) return null;
       if (r.want !== name) this._rename(r, name);
@@ -4072,6 +4083,7 @@ var PlayerBook = class {
       r = { name: free, want: name, pid, key: hash, created: Date.now(), lastSeen: Date.now(), level: 1, friends: [], blocked: [], inbox: [], rev: 0, save: null, file: this._freeFile(free) };
       this._add(r);
     }
+    if (steamId) r.steam = steamId;
     this.touch(r);
     return r;
   }
@@ -4110,6 +4122,94 @@ var PlayerBook = class {
   close() {
     clearInterval(this.timer);
     return this.flush();
+  }
+};
+
+// server/admin.mjs
+import { randomInt } from "node:crypto";
+var LETTERS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+var TRIES = 5;
+var plain = (s) => String(s ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+var Admins = class {
+  constructor(rooms) {
+    this.rooms = rooms;
+    this.code = null;
+  }
+  list() {
+    return [...this.rooms.book.byPid.values()].filter((r) => r.admin);
+  }
+  newCode() {
+    const s = Array.from({ length: 8 }, () => LETTERS[randomInt(LETTERS.length)]).join("");
+    return this.code = `${s.slice(0, 4)}-${s.slice(4)}`;
+  }
+  set(rec, on) {
+    rec.admin = on || void 0;
+    this.rooms.book.dirty.add(rec);
+    const p = [...this.rooms.players.values()].find((x) => x.rec === rec);
+    if (!p) return;
+    p.send(pack("admin", on));
+    this.rooms._list();
+  }
+  ban(rec, on) {
+    rec.banned = on || void 0;
+    this.rooms.book.dirty.add(rec);
+    const p = on && [...this.rooms.players.values()].find((x) => x.rec === rec);
+    if (p) p.drop("banned");
+  }
+  handle(p, type, d) {
+    if (type === "claim") return this._claim(p, d), true;
+    if (type !== "adm") return false;
+    if (!isObj(d)) return true;
+    const reply = (code, name) => p.send(pack("adm", { do: d.do, code, name }));
+    if (!p.rec.admin) return reply("denied"), true;
+    const { rooms } = this, log = (x) => rooms.log(T.adminDid(p.name, `${d.do}${x ? ` ${x}` : ""}`));
+    switch (d.do) {
+      case "say": {
+        const text = cleanText(d.text);
+        if (text) rooms.say(text), log(text);
+        return true;
+      }
+      case "kick":
+      case "ban":
+      case "unban": {
+        const r = Number.isInteger(d.to) ? rooms.players.get(d.to)?.rec : rooms.book.byName(d.to);
+        if (!r) return reply("gone", cleanText(d.to).slice(0, 20)), true;
+        if (r === p.rec || r.admin && d.do !== "unban") return reply("isadmin", r.name), true;
+        if (d.do === "kick") {
+          const o = [...rooms.players.values()].find((x) => x.rec === r);
+          if (!o) return reply("gone", r.name), true;
+          o.drop("kicked");
+        } else this.ban(r, d.do === "ban");
+        log(r.name);
+        return reply("ok", r.name), true;
+      }
+      case "spawn":
+      case "meteor": {
+        const host = p.room?.host;
+        if (!host) return true;
+        const at = { x: num(d.x, -2e4, 2e4), z: num(d.z, -2e4, 2e4) };
+        if (d.do === "spawn") {
+          if (typeof d.type !== "string" || !/^\w{1,40}$/.test(d.type)) return true;
+          host.send(pack("summon", { type: d.type, n: Math.round(num(d.n, 1, 20, 1)), ...at }));
+        } else host.send(pack("summon", { meteor: d.level == null ? 0 : Math.round(num(d.level, 1, 99, 1)), ...at }));
+        log(d.type ?? d.level);
+        return true;
+      }
+    }
+    return true;
+  }
+  _claim(p, d) {
+    const say2 = (code) => p.send(pack("adm", { do: "claim", code }));
+    if (p.rec.admin) return say2("already");
+    if (!this.code) return say2("nocode");
+    if (plain(d) !== plain(this.code)) {
+      p.claims = (p.claims ?? 0) + 1;
+      return p.claims >= TRIES ? p.drop("kicked") : say2("wrong");
+    }
+    this.code = null;
+    this.set(p.rec, true);
+    this.rooms.book.flush();
+    this.rooms.log(T.adminNow(p.name));
   }
 };
 
@@ -4338,7 +4438,7 @@ function cleanItems(v) {
   if (!Array.isArray(v) || v.length > TRADE_SLOTS) return null;
   const out = [];
   for (const s of v) {
-    if (!Array.isArray(s) || typeof s[0] !== "string" || !ID_RE.test(s[0]) || !Number.isInteger(s[1]) || s[1] < 1 || s[1] > 1e6) return null;
+    if (!Array.isArray(s) || typeof s[0] !== "string" || !ID_RE.test(s[0]) || STEAM_ONLY.test(s[0]) || !Number.isInteger(s[1]) || s[1] < 1 || s[1] > 1e6) return null;
     out.push(Number.isFinite(s[2]) ? [s[0], s[1], Math.round(s[2])] : [s[0], s[1]]);
   }
   return out;
@@ -4469,6 +4569,8 @@ function cleanLook(v) {
 function cleanSave(v) {
   if (!isObj(v) || JSON.stringify(v).length > SAVE_MAX) return null;
   if (!Number.isInteger(v.level) || v.level < 1 || v.level > 99 || !Number.isFinite(v.money) || v.money < 0 || v.money > 1e12 || !isObj(v.inventory) || !Array.isArray(v.inventory.bag)) return null;
+  for (const k of ["gold", "vip", "autoHuntUntil"]) delete v[k];
+  v.inventory.bag = v.inventory.bag.map((s) => Array.isArray(s) && STEAM_ONLY.test(s[0]) ? null : s);
   return v;
 }
 function cleanPose(v) {
@@ -4485,6 +4587,7 @@ var Rooms = class {
     this.worlds = new Map(WORLDS.map((w) => [w, { id: w, players: /* @__PURE__ */ new Set(), host: null, hostT: 0, meteors: null, meteorsT: 0 }]));
     this.social = new Social(this);
     this.trades = new Trades(this);
+    this.admins = new Admins(this);
     this.timer = setInterval(() => this.tick(), TICK);
   }
   stop() {
@@ -4497,23 +4600,23 @@ var Rooms = class {
     for (const p of room.players) if (p !== except) p.send(text);
   }
   _list() {
-    this._all(pack("list", [...this.players.values()].map((p) => ({ id: p.id, pid: p.pid, name: p.name, level: p.level, world: p.room?.id ?? null }))));
+    this._all(pack("list", [...this.players.values()].map((p) => ({ id: p.id, pid: p.pid, name: p.name, level: p.level, world: p.room?.id ?? null, admin: p.rec.admin ? true : void 0 }))));
   }
   join(hello, send, { canCreate, drop = () => {
-  } } = {}) {
+  }, steamId } = {}) {
     if (!isObj(hello) || hello.v !== PROTOCOL) return { deny: "version" };
     if (this.password && hello.pass !== this.password) return { deny: hello.pass ? "badpass" : "password" };
     if (!/^[a-f0-9]{16,64}$/.test(hello.pid) || typeof hello.key !== "string" || hello.key.length < 16 || hello.key.length > 128) return { deny: "version" };
-    const again = [...this.players.values()].find((o) => o.pid === hello.pid);
+    const again = [...this.players.values()].find((o) => o.pid === hello.pid || steamId && o.rec.steam === steamId);
     if (!again && this.players.size >= this.max) return { deny: "full" };
-    const rec = this.book.login(hello.pid, hello.key, cleanName(hello.name), canCreate);
+    const rec = this.book.login(hello.pid, hello.key, cleanName(hello.name), canCreate, steamId);
     if (!rec) return { deny: "auth" };
     if (rec.banned) return { deny: "banned" };
     if (again) again.drop(), this.leave(again);
     const { name } = rec;
     const p = { id: this.nextId++, name, pid: rec.pid, rec, drop, level: rec.save?.level ?? 1, look: cleanLook(rec.save ? rec.save.inventory.equipped : hello.look), skin: cleanSkin(hello.skin), skinRev: 1, send, room: null, pose: null, dirty: false, busy: false, seen: /* @__PURE__ */ new Map() };
     this.players.set(p.id, p);
-    p.send(pack("welcome", { id: p.id, name: p.name, max: this.max, server: this.name, motd: this.motd, rev: rec.rev, save: rec.save, inbox: rec.inbox }));
+    p.send(pack("welcome", { id: p.id, name: p.name, max: this.max, server: this.name, motd: this.motd, rev: rec.rev, save: rec.save, inbox: rec.inbox, admin: !!rec.admin }));
     this._all(pack("note", { kind: "join", name: p.name }), p);
     this._list();
     this.social.online(p);
@@ -4618,7 +4721,7 @@ var Rooms = class {
       case "save":
         return this._save(p, d);
     }
-    if (this.social.handle(p, type, d) || this.trades.handle(p, type, d)) return;
+    if (this.admins.handle(p, type, d) || this.social.handle(p, type, d) || this.trades.handle(p, type, d)) return;
     if (!room) return;
     switch (type) {
       case "p": {
@@ -4698,7 +4801,7 @@ var MAX_PER_IP = 8;
 var RATE = { fill: 90, burst: 240 };
 var HELLO_TIMEOUT = 1e4;
 var NEW_PER_HOUR = 30;
-async function startServer({ http: makeHttp, port, name, max, motd, password = "", official = false, io, log = console.log }) {
+async function startServer({ http: makeHttp, port, name, max, motd, password = "", official = false, verifySteam = null, io, log = console.log }) {
   const book = await new PlayerBook({ io, log }).open();
   const rooms = new Rooms({ name, max, motd, password, book, log });
   const http2 = makeHttp(() => ({ game: "palien", name, players: rooms.players.size, max, version: PROTOCOL, locked: !!password, official, motd }));
@@ -4711,7 +4814,6 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
     created.set(ip, [...l, now]);
     return true;
   };
-  const sockets = /* @__PURE__ */ new Map();
   http2.on("upgrade", (req, socket, head) => {
     socket.on("error", () => {
     });
@@ -4734,7 +4836,8 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
     ws.on("pong", () => ws.alive = true);
     ws.on("error", () => {
     });
-    ws.on("message", (raw, binary) => {
+    let greeted = false;
+    ws.on("message", async (raw, binary) => {
       if (binary) return;
       const now = performance.now();
       tokens = Math.min(RATE.burst, tokens + (now - last) / 1e3 * RATE.fill);
@@ -4748,12 +4851,15 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
       }
       if (!Array.isArray(msg) || typeof msg[0] !== "string") return;
       if (!player) {
-        if (msg[0] !== "hello") return;
+        if (msg[0] !== "hello" || greeted) return;
+        greeted = true;
         clearTimeout(helloT);
-        const p = rooms.join(msg[1], send, { canCreate: canCreate(ip), drop: () => deny("elsewhere") });
+        const steamId = verifySteam ? await verifySteam(msg[1]?.steam) : void 0;
+        if (ws.readyState !== ws.OPEN) return;
+        if (verifySteam && !steamId) return deny("steam");
+        const p = rooms.join(msg[1], send, { canCreate: canCreate(ip), drop: (why = "elsewhere") => deny(why), steamId });
         if (p.deny) return deny(p.deny);
         player = p;
-        sockets.set(p, ws);
         return;
       }
       try {
@@ -4766,7 +4872,7 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
       clearTimeout(helloT);
       const n = (perIp.get(ip) ?? 1) - 1;
       n > 0 ? perIp.set(ip, n) : perIp.delete(ip);
-      if (player) sockets.delete(player), rooms.leave(player);
+      if (player) rooms.leave(player);
     });
   }
   const beat = setInterval(() => {
@@ -4783,8 +4889,7 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
     rooms,
     port: http2.address().port,
     kick(p, why = "kicked") {
-      const ws = sockets.get(p);
-      if (ws) ws.send(JSON.stringify(["deny", why])), ws.close();
+      p.drop(why);
     },
     async close() {
       clearInterval(beat);
@@ -4940,7 +5045,18 @@ async function publicIp() {
   }
   return null;
 }
-async function guide(cfg, port) {
+function adminHelp(admins, fresh = false) {
+  const list = admins.list();
+  if (list.length) say(`      Admins: ${list.map((r) => r.name).join(", ")}`);
+  if (!list.length || fresh) {
+    say("      Join your server, open the chat (Enter) and type this:\n");
+    say(`        ${cyan(bold(`/admin ${admins.code ?? admins.newCode()}`))}
+`);
+    say(dim("      Only you can see this code. It works once."));
+  }
+  say(dim("      Add another admin: type  admin PlayerName  in this window."));
+}
+async function guide(cfg, port, admins) {
   const ips = localIps(), ip = await publicIp() ?? ips.find((x) => !isPrivate(x)) ?? ips[0] ?? "127.0.0.1";
   const short = (x) => port === 7777 ? x : `${x}:${port}`;
   line();
@@ -4956,7 +5072,11 @@ async function guide(cfg, port) {
   say(`        ${cyan(bold(short(ip)))}`);
   if (ips[0] && ips[0] !== ip) say(dim(`        Same network: ${short(ips[0])}`));
   say(`
- ${bold("3)")} Characters are saved in ${cyan(PLAYERS)}`);
+ ${bold("3)")} ${admins.list().length ? "Server admins" : bold("Make yourself admin")}
+`);
+  adminHelp(admins);
+  say(`
+ ${bold("4)")} Characters are saved in ${cyan(PLAYERS)}`);
   say(dim("      Backed up daily to the backups folder. Do not delete these folders."));
   line();
   say(` ${bold("Keep this window open")} - closing it stops the server. Type ${bold("help")} for commands.`);
@@ -4968,6 +5088,8 @@ var HELP = [
   ["kick <player>", "remove a player"],
   ["ban <player>", "block a player from joining"],
   ["unban <player>", "lift a ban"],
+  ["admin <player>", "make a player admin (without a name: list, and a code for you)"],
+  ["unadmin <player>", "take admin rights away"],
   ["transfer <old> > <new>", "move a character to another registration (player lost their browser data)"],
   ["backup", "back up the player files now"],
   ["address", "show the address again"],
@@ -4984,7 +5106,7 @@ function commands(server, cfg, stop) {
       case "players": {
         say(dim(`  Registered players: ${book.size}`));
         const list = [...rooms.players.values()];
-        return say(list.length ? list.map((p) => `  ${p.name}  ${dim(`Lv.${p.level} - ${WORLDS2[p.room?.id] ?? "loading"}`)}`).join("\n") : "  Nobody is online.");
+        return say(list.length ? list.map((p) => `  ${p.name}${p.rec.admin ? yellow(" [admin]") : ""}  ${dim(`Lv.${p.level} - ${WORLDS2[p.room?.id] ?? "loading"}`)}`).join("\n") : "  Nobody is online.");
       }
       case "say":
         return arg ? (rooms.say(arg), say(green("  Sent"))) : say("  Usage: say Hello everyone");
@@ -4996,11 +5118,17 @@ function commands(server, cfg, stop) {
       case "unban": {
         const r = book.byName(arg), ban = cmd.toLowerCase() === "ban";
         if (!r) return say("  No registered player with that name.");
-        r.banned = ban || void 0;
-        book.touch(r);
-        const p = rooms.find(r.name);
-        if (ban && p) server.kick(p, "banned");
+        rooms.admins.ban(r, ban);
         return say(`  ${r.name}: ${ban ? "banned" : "unbanned"}`);
+      }
+      case "admin":
+      case "unadmin": {
+        const on = cmd.toLowerCase() === "admin";
+        if (!arg && on) return adminHelp(rooms.admins, true);
+        const r = book.byName(arg);
+        if (!r) return say("  No registered player with that name. They must join your server once first.");
+        rooms.admins.set(r, on);
+        return say(on ? green(`  ${r.name} is now an admin. In the game: /help`) : `  ${r.name} is no longer an admin`);
       }
       case "transfer": {
         const [from, to] = arg.split(">").map((n) => book.byName(n));
@@ -5014,7 +5142,7 @@ function commands(server, cfg, stop) {
       case "backup":
         return await book.flush(), say(`  ${backup() ?? "Nothing to back up yet."}`);
       case "address":
-        return guide(cfg, server.port);
+        return guide(cfg, server.port, rooms.admins);
       case "stop":
         return stop();
       default:
@@ -5053,7 +5181,7 @@ async function main() {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   rl.on("SIGINT", stop);
-  await guide(cfg, server.port);
+  await guide(cfg, server.port, server.rooms.admins);
   commands(server, cfg, stop);
   if (cfg.showInServerList)
     announcer({
