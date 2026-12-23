@@ -1,6 +1,6 @@
 {
-  "version": "1.3.0",
+  "version": "1.4.0",
   "file": "palien-server.mjs",
-  "sha256": "65baa6ae7fa5d0e52c97a7dbb4e4a43a7a84759602a60caf79ee11041b74e9d7",
-  "sig": "c59Qg1ooDHGU5bMVEJ+18VxxWaM1oBmj5mSjc1ZNlyinMbzQJKK4+QEQvcZPxZOTfvfmdX7FZtq02O0B4yZjAw=="
+  "sha256": "a1ac7bc58c1f49e89fedf9cbac7c700a75e145b3986820a0c1b71ac416eb0388",
+  "sig": "+kxGnTp9xlDVJHqrnvNuby//AI0u6Q+S3nea0JfsGKykcxeLjpTQRSwdBFEJ+rNhpOSSW5Au0ucywN+FLy54Bw=="
 }

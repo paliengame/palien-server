@@ -1,4 +1,4 @@
-// Palien community server 1.3.0 - https://github.com/paliengame/palien-server
+// Palien community server 1.4.0 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -3877,7 +3877,8 @@ var TRADE_SLOTS = 12;
 var TRADE_RANGE = 14;
 var DUEL = { count: 3.5, time: 180, range: 45, rate: 8, scale: 0.4, cap: 0.2 };
 var MARKET = { commission: 0.03, stallTime: 24 * 3600 * 1e3, maxListings: 8 };
-var FEATURES = ["duel", "market"];
+var FEATURES = ["duel", "market", "loot"];
+var LOOT = { room: 600, each: 150, lock: 15, lockMeteor: 30, lockReward: 120, life: 600 };
 var ASK_TIME = 30;
 var STEAM_ONLY = /^(vip_|auto_hunt_)/;
 var WORLDS = ["overworld", "nether", "ice"];
@@ -4799,13 +4800,21 @@ function cleanPose(v) {
   for (const i of [0, 1, 2, 3, 5, 6, 7, 8]) if (!Number.isFinite(v[i])) return null;
   return [num(v[0], -2e4, 2e4), num(v[1], -2e4, 2e4), num(v[2], -2e4, 2e4), num(v[3], -1e4, 1e4), v[4], v[5] & 65535, num(v[6], 0, 9), num(v[7], 0, 100), v[8] & 65535];
 }
+var nums = (v, n, lim) => Array.isArray(v) && v.length === n && v.every(Number.isFinite) ? v.map((x) => num(x, -lim, lim)) : null;
+function cleanDrop(d) {
+  if (!isObj(d) || !Number.isInteger(d.k) || d.k < 1 || !Number.isInteger(d.q) || d.q < 1 || d.q > 1e6) return null;
+  if (d.i !== null && (typeof d.i !== "string" || !/^[\w+-]{1,48}$/.test(d.i) || STEAM_ONLY.test(d.i))) return null;
+  const p = nums(d.p, 3, 2e4), v = nums(d.v, 3, 30);
+  if (!p || !v) return null;
+  return { i: d.i, q: d.q, p, v, c: num(d.c | 0, 0, 16777215), left: Number.isFinite(d.left) ? num(d.left, 0, 1e7) : void 0, life: num(d.life, 5, LOOT.life, 90), lock: num(d.lock, 0, LOOT.lockReward) };
+}
 var Rooms = class {
   constructor({ name = "Palien", max = 20, motd = "", password = "", book = new PlayerBook(), log = () => {
   }, now = () => performance.now() } = {}) {
     Object.assign(this, { name, max, motd, password, book, log, now });
     this.players = /* @__PURE__ */ new Map();
     this.nextId = 1;
-    this.worlds = new Map(WORLDS.map((w) => [w, { id: w, players: /* @__PURE__ */ new Set(), host: null, hostT: 0, meteors: null, meteorsT: 0 }]));
+    this.worlds = new Map(WORLDS.map((w) => [w, { id: w, players: /* @__PURE__ */ new Set(), host: null, hostT: 0, meteors: null, meteorsT: 0, loot: /* @__PURE__ */ new Map() }]));
     this.social = new Social(this);
     this.trades = new Trades(this);
     this.duels = new Duels(this);
@@ -4885,7 +4894,7 @@ var Rooms = class {
     const others = [...room.players].map((o) => this._card(o, p));
     room.players.add(p);
     if (!room.host) room.host = p, room.hostT = this.now();
-    p.send(pack("room", { world: id, host: room.host.id, players: others, meteors: room.meteors && { state: room.meteors, age: (this.now() - room.meteorsT) / 1e3 } }));
+    p.send(pack("room", { world: id, host: room.host.id, players: others, meteors: room.meteors && { state: room.meteors, age: (this.now() - room.meteorsT) / 1e3 }, loot: [...room.loot].map(([key, l]) => this._lootRow(key, l)) }));
     this._list();
   }
   _pickHost(room, avoid = null) {
@@ -4894,12 +4903,43 @@ var Rooms = class {
     room.hostT = this.now();
     if (room.host) this._room(room, pack("host", room.host.id));
   }
+  _lootRow(key, l) {
+    const age = (this.now() - l.at) / 1e3;
+    return { key, by: l.by, i: l.i, q: l.q, p: l.p, v: l.v, c: l.c, left: l.left, age, life: l.life, lock: Math.max(0, l.lock - age) };
+  }
+  _drop(p, list) {
+    const { room } = p, out = [];
+    let mine = 0;
+    for (const l of room.loot.values()) if (l.by === p.id) mine++;
+    for (const d of list) {
+      const l = cleanDrop(d);
+      if (!l || mine >= LOOT.each || room.loot.size >= LOOT.room) {
+        if (Number.isInteger(d?.k)) p.send(pack("lno", `${p.id}.${d.k}`));
+        continue;
+      }
+      const key = `${p.id}.${d.k}`;
+      if (room.loot.has(key)) continue;
+      mine++;
+      room.loot.set(key, { ...l, by: p.id, at: this.now() });
+      out.push(this._lootRow(key, room.loot.get(key)));
+    }
+    if (out.length) this._room(room, pack("ldrop", out), p);
+  }
+  _take(p, key) {
+    const { room } = p, l = typeof key === "string" && key.length < 40 ? room.loot.get(key) : null;
+    if (!l) return p.send(pack("ltook", [String(key).slice(0, 40), 0]));
+    const age = (this.now() - l.at) / 1e3;
+    if (l.by !== p.id && age < l.lock && this.players.get(l.by)?.room === room) return p.send(pack("ltook", [key, -1]));
+    room.loot.delete(key);
+    this._room(room, pack("ltook", [key, p.id]));
+  }
   tick() {
     this.social.tick();
     this.trades.tick();
     this.duels.tick();
     this.market.tick();
     for (const room of this.worlds.values()) {
+      for (const [key, l] of room.loot) if (this.now() - l.at > l.life * 1e3 + 1500) room.loot.delete(key);
       if (!room.players.size) continue;
       if (room.players.size > 1 && this.now() - room.hostT > HOST_TIMEOUT) {
         room.host.busy = true;
@@ -4968,6 +5008,14 @@ var Rooms = class {
       case "fx":
         if (Array.isArray(d) && d.length === 5 && d.every(Number.isFinite)) this._room(room, pack("fx", [p.id, d[0] ? 1 : 0, d[1] | 0, num(d[2] | 0, 0, 2), num(d[3], 1, 2), num(d[4], -1, 1)]), p);
         return;
+      case "use":
+        if (Number.isInteger(d) && d >= 0 && d < 8) this._room(room, pack("use", [p.id, d]), p);
+        return;
+      case "ldrop":
+        if (Array.isArray(d) && d.length <= 60) this._drop(p, d);
+        return;
+      case "ltake":
+        return this._take(p, d);
       case "sync":
         if (!host) room.host?.send(pack("sync", p.id));
         return;
@@ -5413,7 +5461,7 @@ var createHttp = (status) => http.createServer((req, res) => {
 });
 
 // server/public/server.mjs
-var VERSION = true ? "1.3.0" : null;
+var VERSION = true ? "1.4.0" : null;
 if (process.argv.includes("--version")) console.log(VERSION), process.exit(0);
 var HERE = path3.dirname(fileURLToPath(import.meta.url));
 var CONFIG = path3.join(HERE, "settings.json");
