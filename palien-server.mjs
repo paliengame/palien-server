@@ -1,4 +1,4 @@
-// Palien community server 1.4.0 - https://github.com/paliengame/palien-server
+// Palien community server 1.4.1 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -4770,7 +4770,7 @@ var Market = class {
 // server/rooms.mjs
 var HOST_TIMEOUT = 1600;
 var TICK = 66;
-var LOOK_SLOTS = ["weapon", "helmet", "chest", "legs", "boots", "wings"];
+var LOOK_SLOTS = ["weapon", "helmet", "chest", "legs", "boots", "wings", "pet"];
 var SKIN_RE = /^data:image\/(webp|png|jpeg);base64,[A-Za-z0-9+/=]+$/;
 var num = (v, lo, hi, def = 0) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def;
 var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -5461,7 +5461,7 @@ var createHttp = (status) => http.createServer((req, res) => {
 });
 
 // server/public/server.mjs
-var VERSION = true ? "1.4.0" : null;
+var VERSION = true ? "1.4.1" : null;
 if (process.argv.includes("--version")) console.log(VERSION), process.exit(0);
 var HERE = path3.dirname(fileURLToPath(import.meta.url));
 var CONFIG = path3.join(HERE, "settings.json");
