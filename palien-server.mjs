@@ -1,4 +1,4 @@
-// Palien community server 1.4.1 - https://github.com/paliengame/palien-server
+// Palien community server 1.4.2 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -3871,6 +3871,25 @@ var PROTOCOL = 2;
 var MAX_SKIN = 24e4;
 var NAME_MAX = 16;
 var CHAT_MAX = 200;
+var CHAT = { burst: 5, per: 10, same: 2, sameFor: 30, mute: [10, 30, 60, 300], calm: 300 };
+var ChatGuard = class {
+  constructor(slack = 0) {
+    Object.assign(this, { per: CHAT.per - slack, sameFor: CHAT.sameFor - slack, log: [], until: 0, strikes: 0, last: -Infinity });
+  }
+  check(text, now) {
+    if (now < this.until) return Math.ceil((this.until - now) / 1e3);
+    const key = text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "") || text;
+    const ago = (sec) => (m) => now - m.t < sec * 1e3;
+    this.log = this.log.filter(ago(this.sameFor));
+    if (this.log.filter(ago(this.per)).length < CHAT.burst && this.log.filter((m) => m.key === key).length < CHAT.same) return this.log.push({ t: now, key }), 0;
+    if (now - this.last > CHAT.calm * 1e3) this.strikes = 0;
+    const mute = CHAT.mute[Math.min(this.strikes++, CHAT.mute.length - 1)];
+    this.until = now + mute * 1e3;
+    this.last = this.until;
+    this.log = [];
+    return mute;
+  }
+};
 var SAVE_MAX = 15e4;
 var PARTY_MAX = 5;
 var TRADE_SLOTS = 12;
@@ -3953,6 +3972,7 @@ var T = {
   writeFailed: (file, why) => `! Could not write ${file}: ${why}`,
   joined: (name, n, max) => `+ ${name} joined (${n}/${max})`,
   left: (name, n, max) => `- ${name} left (${n}/${max})`,
+  muted: (name, sec) => `  ${name} is typing too fast, muted for ${sec} s`,
   badSave: (name) => `! ${name}: invalid save ignored`,
   badMessage: (type, why) => `! Could not handle message (${type}): ${why}`,
   adminNow: (name) => `* ${name} is now an admin`,
@@ -4813,6 +4833,7 @@ var Rooms = class {
   }, now = () => performance.now() } = {}) {
     Object.assign(this, { name, max, motd, password, book, log, now });
     this.players = /* @__PURE__ */ new Map();
+    this.guards = /* @__PURE__ */ new WeakMap();
     this.nextId = 1;
     this.worlds = new Map(WORLDS.map((w) => [w, { id: w, players: /* @__PURE__ */ new Set(), host: null, hostT: 0, meteors: null, meteorsT: 0, loot: /* @__PURE__ */ new Map() }]));
     this.social = new Social(this);
@@ -4957,8 +4978,21 @@ var Rooms = class {
       for (const p of moved) p.dirty = false;
     }
   }
+  _mayTalk(p, text) {
+    let g = this.guards.get(p.rec);
+    if (!g) this.guards.set(p.rec, g = new ChatGuard(2));
+    const muted = this.now() < g.until, wait = g.check(text, this.now());
+    if (!wait) return true;
+    if (!muted) this.log(T.muted(p.name, wait));
+    this.social.err(p, "spam", wait);
+    return false;
+  }
   handle(p, type, d) {
     const room = p.room, host = room?.host === p;
+    if (type === "chat" || type === "pchat" || type === "w") {
+      const text = cleanText(type === "w" ? d?.text : d);
+      if (text && !this._mayTalk(p, text)) return;
+    }
     switch (type) {
       case "ping":
         return p.send(pack("pong", num(d, 0, 1e15)));
@@ -5461,7 +5495,7 @@ var createHttp = (status) => http.createServer((req, res) => {
 });
 
 // server/public/server.mjs
-var VERSION = true ? "1.4.1" : null;
+var VERSION = true ? "1.4.2" : null;
 if (process.argv.includes("--version")) console.log(VERSION), process.exit(0);
 var HERE = path3.dirname(fileURLToPath(import.meta.url));
 var CONFIG = path3.join(HERE, "settings.json");
