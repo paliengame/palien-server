@@ -1,4 +1,4 @@
-// Palien community server 1.4.2 - https://github.com/paliengame/palien-server
+// Palien community server 1.4.3 - https://github.com/paliengame/palien-server
 // Bundled file. Includes "ws" (MIT), see THIRD-PARTY.txt
 import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -4389,6 +4389,7 @@ var Social = class {
       return why ? (this.err(p, why, from.name), this.err(from, why, p.name)) : this.rooms.duels.open(from, p);
     }
     if (p.trade || from.trade) return this.err(p, "busy", from.name);
+    if (p.duel || from.duel) return this.err(p, "dueling", from.name);
     if (p.room !== from.room || dist(p, from) > TRADE_RANGE) return this.err(p, "far", from.name), this.err(from, "far", p.name);
     this.rooms.trades.open(from, p);
   }
@@ -4788,6 +4789,7 @@ var Market = class {
 };
 
 // server/rooms.mjs
+var SKIN_EVERY = 5e3;
 var HOST_TIMEOUT = 1600;
 var TICK = 66;
 var LOOK_SLOTS = ["weapon", "helmet", "chest", "legs", "boots", "wings", "pet"];
@@ -4828,6 +4830,13 @@ function cleanDrop(d) {
   if (!p || !v) return null;
   return { i: d.i, q: d.q, p, v, c: num(d.c | 0, 0, 16777215), left: Number.isFinite(d.left) ? num(d.left, 0, 1e7) : void 0, life: num(d.life, 5, LOOT.life, 90), lock: num(d.lock, 0, LOOT.lockReward) };
 }
+var finite = (v) => Number.isFinite(v) ? v : v === null ? null : void 0;
+function cleanMeteors(l) {
+  if (!Array.isArray(l) || l.length > 12) return null;
+  if (!l.every((m) => isObj(m) && Number.isInteger(m.level) && m.level > 0 && m.level < 1e3 && (m.phase === "wait" || m.phase === "down"))) return null;
+  return l.map((m) => ({ level: m.level, phase: m.phase, in: finite(m.in), next: finite(m.next), x: finite(m.x), z: finite(m.z), hp: finite(m.hp) }));
+}
+var away = (p) => p.busy || p.stalled;
 var Rooms = class {
   constructor({ name = "Palien", max = 20, motd = "", password = "", book = new PlayerBook(), log = () => {
   }, now = () => performance.now() } = {}) {
@@ -4859,7 +4868,7 @@ var Rooms = class {
   }, steamId } = {}) {
     if (!isObj(hello) || hello.v !== PROTOCOL) return { deny: "version" };
     if (this.password && hello.pass !== this.password) return { deny: hello.pass ? "badpass" : "password" };
-    if (!/^[a-f0-9]{16,64}$/.test(hello.pid) || typeof hello.key !== "string" || hello.key.length < 16 || hello.key.length > 128) return { deny: "version" };
+    if (typeof hello.pid !== "string" || !/^[a-f0-9]{16,64}$/.test(hello.pid) || typeof hello.key !== "string" || hello.key.length < 16 || hello.key.length > 128) return { deny: "version" };
     this.book.adopt(hello.pid, hello.key, hello.old);
     const known = this.book.find(hello.pid), again = [...this.players.values()].find((o) => o.rec === known || steamId && o.rec.steam === steamId);
     if (!again && this.players.size >= this.max) return { deny: "full" };
@@ -4868,7 +4877,7 @@ var Rooms = class {
     if (rec.banned) return { deny: "banned" };
     if (again) again.drop(), this.leave(again);
     const { name } = rec;
-    const p = { id: this.nextId++, name, pid: rec.pid, rec, drop, level: rec.save?.level ?? 1, look: cleanLook(rec.save ? rec.save.inventory.equipped : hello.look), skin: cleanSkin(hello.skin), skinRev: 1, send, room: null, pose: null, dirty: false, busy: false, seen: /* @__PURE__ */ new Map() };
+    const p = { id: this.nextId++, name, pid: rec.pid, rec, drop, level: rec.save?.level ?? 1, look: cleanLook(rec.save ? rec.save.inventory.equipped : hello.look), skin: cleanSkin(hello.skin), skinRev: 1, send, room: null, pose: null, dirty: false, busy: false, stalled: false, seen: /* @__PURE__ */ new Map() };
     this.players.set(p.id, p);
     p.send(pack("welcome", { id: p.id, name: p.name, max: this.max, server: this.name, motd: this.motd, rev: rec.rev, save: rec.save, inbox: rec.inbox, admin: !!rec.admin, feat: FEATURES }));
     this._all(pack("note", { kind: "join", name: p.name }), p);
@@ -4910,6 +4919,7 @@ var Rooms = class {
     const room = this.worlds.get(id);
     if (!room) return;
     p.room = room;
+    p.stalled = false;
     p.busy = true;
     for (const o of room.players) o.send(pack("in", this._card(p, o)));
     const others = [...room.players].map((o) => this._card(o, p));
@@ -4920,9 +4930,14 @@ var Rooms = class {
   }
   _pickHost(room, avoid = null) {
     const list = [...room.players];
-    room.host = list.find((p) => !p.busy && p !== avoid) ?? list.find((p) => p !== avoid) ?? list[0] ?? null;
+    room.host = list.find((p) => !away(p) && p !== avoid) ?? list.find((p) => p !== avoid) ?? list[0] ?? null;
     room.hostT = this.now();
     if (room.host) this._room(room, pack("host", room.host.id));
+  }
+  _ready(p) {
+    p.stalled = false;
+    const { host } = p.room;
+    if (!p.busy && host && host !== p && away(host)) this._pickHost(p.room, host);
   }
   _lootRow(key, l) {
     const age = (this.now() - l.at) / 1e3;
@@ -4963,8 +4978,8 @@ var Rooms = class {
       for (const [key, l] of room.loot) if (this.now() - l.at > l.life * 1e3 + 1500) room.loot.delete(key);
       if (!room.players.size) continue;
       if (room.players.size > 1 && this.now() - room.hostT > HOST_TIMEOUT) {
-        room.host.busy = true;
-        if ([...room.players].some((p) => !p.busy)) this._pickHost(room, room.host);
+        room.host.stalled = true;
+        if ([...room.players].some((p) => !away(p))) this._pickHost(room, room.host);
         else room.hostT = this.now();
       }
       const moved = [...room.players].filter((p) => p.dirty && p.pose);
@@ -4988,6 +5003,7 @@ var Rooms = class {
     return false;
   }
   handle(p, type, d) {
+    if (this.players.get(p.id) !== p) return;
     const room = p.room, host = room?.host === p;
     if (type === "chat" || type === "pchat" || type === "w") {
       const text = cleanText(type === "w" ? d?.text : d);
@@ -5012,7 +5028,8 @@ var Rooms = class {
         return room && this._room(room, pack("look", { id: p.id, look: p.look, level: p.level }), p);
       case "skin": {
         const s = cleanSkin(d);
-        if (!s) return;
+        if (!s || this.now() - (p.skinAt ?? -Infinity) < SKIN_EVERY) return;
+        p.skinAt = this.now();
         p.skin = s;
         p.skinRev++;
         if (room) {
@@ -5028,13 +5045,16 @@ var Rooms = class {
     switch (type) {
       case "p": {
         const pose = cleanPose(d);
-        if (pose) p.pose = pose, p.dirty = true;
+        if (!pose) return;
+        p.pose = pose;
+        p.dirty = true;
+        if (p.stalled) this._ready(p);
         return;
       }
       case "busy":
         p.busy = !!d;
-        if (p.busy && host && [...room.players].some((o) => !o.busy)) this._pickHost(room, p);
-        else if (!p.busy && room.host?.busy && !host) this._pickHost(room, room.host);
+        if (!p.busy) this._ready(p);
+        else if (host && [...room.players].some((o) => !away(o))) this._pickHost(room, p);
         return;
       case "shot":
         if (Array.isArray(d) && d.length === 7 && d.every(Number.isFinite)) this._room(room, pack("shot", [p.id, ...d]), p);
@@ -5072,7 +5092,8 @@ var Rooms = class {
         if (!isObj(d) || !Array.isArray(d.list) || d.list.length > 200) return;
         return d.to ? this._to(room, d.to, pack("dyn", d.list)) : this._room(room, pack("dyn", d.list), p);
       case "meteors":
-        if (!Array.isArray(d) || d.length > 12) return;
+        d = cleanMeteors(d);
+        if (!d) return;
         room.meteors = d;
         room.meteorsT = this.now();
         return this._room(room, pack("meteors", d), p);
@@ -5131,7 +5152,7 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
     socket.on("error", () => {
     });
     const ip = socket.remoteAddress;
-    if (new URL(req.url, "http://x").pathname !== "/ws" || (perIp.get(ip) ?? 0) >= MAX_PER_IP) return socket.destroy();
+    if (String(req.url).split("?")[0] !== "/ws" || (perIp.get(ip) ?? 0) >= MAX_PER_IP) return socket.destroy();
     wss.handleUpgrade(req, socket, head, (ws) => connect(ws, ip));
   });
   function connect(ws, ip) {
@@ -5145,12 +5166,24 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
       if (ws.bufferedAmount > 1e6 && (text.startsWith('["ps"') || text.startsWith('["mobs"'))) return;
       ws.send(text);
     };
-    const deny = (why) => (ws.send(JSON.stringify(["deny", why])), ws.close());
+    const deny = (why) => (ws.send(JSON.stringify(["deny", why])), ws.close(), setTimeout(() => ws.terminate(), 1500).unref());
     ws.on("pong", () => ws.alive = true);
     ws.on("error", () => {
     });
     let greeted = false, proved = false;
-    ws.on("message", async (raw, binary) => {
+    const greet = async (type, d) => {
+      if (type === "who" && identity2 && !proved) return proved = true, ws.send(JSON.stringify(["iam", identity2.prove(d, ip)]));
+      if (type !== "hello" || greeted) return;
+      greeted = true;
+      clearTimeout(helloT);
+      const steamId = verifySteam ? await verifySteam(d?.steam) : void 0;
+      if (ws.readyState !== ws.OPEN) return;
+      if (verifySteam && !steamId) return deny("steam");
+      const p = rooms.join(d, send, { canCreate: canCreate(ip), drop: (why = "elsewhere") => deny(why), steamId });
+      if (p.deny) return deny(p.deny);
+      player = p;
+    };
+    ws.on("message", (raw, binary) => {
       if (binary) return;
       const now = performance.now();
       tokens = Math.min(RATE.burst, tokens + (now - last) / 1e3 * RATE.fill);
@@ -5163,23 +5196,11 @@ async function startServer({ http: makeHttp, port, name, max, motd, password = "
         return;
       }
       if (!Array.isArray(msg) || typeof msg[0] !== "string") return;
-      if (!player) {
-        if (msg[0] === "who" && identity2 && !proved) return proved = true, ws.send(JSON.stringify(["iam", identity2.prove(msg[1], ip)]));
-        if (msg[0] !== "hello" || greeted) return;
-        greeted = true;
-        clearTimeout(helloT);
-        const steamId = verifySteam ? await verifySteam(msg[1]?.steam) : void 0;
-        if (ws.readyState !== ws.OPEN) return;
-        if (verifySteam && !steamId) return deny("steam");
-        const p = rooms.join(msg[1], send, { canCreate: canCreate(ip), drop: (why = "elsewhere") => deny(why), steamId });
-        if (p.deny) return deny(p.deny);
-        player = p;
-        return;
-      }
+      if (!player) return void greet(msg[0], msg[1]).catch((e) => (log(T.badMessage(msg[0].slice(0, 20), e.message)), ws.terminate()));
       try {
         rooms.handle(player, msg[0], msg[1]);
       } catch (e) {
-        log(T.badMessage(msg[0], e.message));
+        log(T.badMessage(msg[0].slice(0, 20), e.message));
       }
     });
     ws.on("close", () => {
@@ -5495,7 +5516,7 @@ var createHttp = (status) => http.createServer((req, res) => {
 });
 
 // server/public/server.mjs
-var VERSION = true ? "1.4.2" : null;
+var VERSION = true ? "1.4.3" : null;
 if (process.argv.includes("--version")) console.log(VERSION), process.exit(0);
 var HERE = path3.dirname(fileURLToPath(import.meta.url));
 var CONFIG = path3.join(HERE, "settings.json");
